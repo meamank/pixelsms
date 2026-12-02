@@ -1,0 +1,241 @@
+--- a/AOSP/mmslib/pdu/PduParser.java
++++ b/app/src/main/java/com/example/pixelsms/mmslib/pdu/PduParser.java
+@@ -15,13 +15,13 @@
+  * limitations under the License.
+  */
+ 
+-package com.android.messaging.mmslib.pdu;
++package com.example.pixelsms.mmslib.pdu;
+ 
+ import android.util.Log;
+ import android.util.SparseArray;
+ 
+-import com.android.messaging.mmslib.InvalidHeaderValueException;
+-import com.android.messaging.util.ContentType;
++import com.example.pixelsms.mmslib.InvalidHeaderValueException;
++import com.example.pixelsms.mmslib.ContentType;
+ 
+ import java.io.ByteArrayInputStream;
+ import java.io.ByteArrayOutputStream;
+@@ -90,17 +90,18 @@
+     /**
+      * Store the "type" parameter in "Content-Type" header field.
+      */
+-    private static byte[] mTypeParam = null;
++    private byte[] mTypeParam = null;
+ 
+     /**
+      * Store the "start" parameter in "Content-Type" header field.
+      */
+-    private static byte[] mStartParam = null;
++    private byte[] mStartParam = null;
+ 
+     /**
+      * Whether to parse content-disposition part header
+      */
+     private final boolean mParseContentDisposition;
++    private final long receivedAtSeconds;
+ 
+     /**
+      * Constructor.
+@@ -109,8 +110,13 @@
+      * @param parseContentDisposition whether to parse the Content-Disposition part header
+      */
+     public PduParser(byte[] pduDataStream, boolean parseContentDisposition) {
++        this(pduDataStream, parseContentDisposition, System.currentTimeMillis() / 1000);
++    }
++
++    public PduParser(byte[] pduDataStream, boolean parseContentDisposition, long receivedAtSeconds) {
+         mPduDataStream = new ByteArrayInputStream(pduDataStream);
+         mParseContentDisposition = parseContentDisposition;
++        this.receivedAtSeconds = receivedAtSeconds;
+     }
+ 
+     /**
+@@ -262,7 +268,9 @@
+         boolean keepParsing = true;
+         PduHeaders headers = new PduHeaders();
+ 
++        int headerCount = 0;
+         while (keepParsing && (pduDataStream.available() > 0)) {
++            if (++headerCount > 512) return null;
+             pduDataStream.mark(1);
+             int headerField = extractByteValue(pduDataStream);
+             /* parse custom text header */
+@@ -529,7 +537,8 @@
+                     if (PduHeaders.VALUE_RELATIVE_TOKEN == token) {
+                         /* need to convert the Delta-seconds-value
+                          * into Date-value */
+-                        timeValue = System.currentTimeMillis() / 1000 + timeValue;
++                        if (timeValue < 0 || timeValue > Long.MAX_VALUE - receivedAtSeconds) return null;
++                        timeValue = receivedAtSeconds + timeValue;
+                     }
+ 
+                     try {
+@@ -863,17 +872,36 @@
+      * @param pduDataStream pdu data input stream
+      * @return parts in PduBody structure
+      */
++    private int parseDepth = 0;
++    private int totalParts = 0;
++
+     protected PduBody parseParts(ByteArrayInputStream pduDataStream) {
++        if (++parseDepth > 8) {
++            --parseDepth;
++            return null;
++        }
++        try {
++            return parsePartsInternal(pduDataStream);
++        } finally {
++            --parseDepth;
++        }
++    }
++
++    private PduBody parsePartsInternal(ByteArrayInputStream pduDataStream) {
+         if (pduDataStream == null) {
+             return null;
+         }
+ 
+         int count = parseUnsignedInt(pduDataStream); // get the number of parts
++        if (count < 0 || count > 128 || (totalParts += count) > 128) return null;
+         PduBody body = new PduBody();
+ 
+         for (int i = 0; i < count; i++) {
+             int headerLength = parseUnsignedInt(pduDataStream);
+             int dataLength = parseUnsignedInt(pduDataStream);
++            if (headerLength < 0 || dataLength < 0 ||
++                    headerLength > pduDataStream.available() ||
++                    dataLength > pduDataStream.available() - headerLength) return null;
+             PduPart part = new PduPart();
+             int startPos = pduDataStream.available();
+             if (startPos <= 0) {
+@@ -934,6 +962,7 @@
+                 if (partContentType.equalsIgnoreCase(ContentType.MMS_MULTIPART_ALTERNATIVE)) {
+                     // parse "multipart/vnd.wap.multipart.alternative".
+                     PduBody childBody = parseParts(new ByteArrayInputStream(partData));
++                    if (childBody == null || childBody.getPartsNum() == 0) return null;
+                     // take the first part of children.
+                     part = childBody.getPart(0);
+                 } else {
+@@ -996,25 +1025,15 @@
+          * So it will be encoded in no more than 5 octets.
+          */
+         assert (null != pduDataStream);
+-        int result = 0;
+-        int temp = pduDataStream.read();
+-        if (temp == -1) {
+-            return temp;
+-        }
+-
+-        while ((temp & 0x80) != 0) {
+-            result = result << 7;
+-            result |= temp & 0x7F;
+-            temp = pduDataStream.read();
+-            if (temp == -1) {
+-                return temp;
+-            }
+-        }
+-
+-        result = result << 7;
+-        result |= temp & 0x7F;
+-
+-        return result;
++        long result = 0;
++        for (int i = 0; i < 5; i++) {
++            int temp = pduDataStream.read();
++            if (temp == -1) return -1;
++            result = (result << 7) | (temp & 0x7F);
++            if (result > Integer.MAX_VALUE) return -1;
++            if ((temp & 0x80) == 0) return (int) result;
++        }
++        return -1;
+     }
+ 
+     /**
+@@ -1354,6 +1373,7 @@
+      */
+     protected static int skipWapValue(ByteArrayInputStream pduDataStream, int length) {
+         assert (null != pduDataStream);
++        if (length < 0 || length > pduDataStream.available()) return -1;
+         byte[] area = new byte[length];
+         int readLen = pduDataStream.read(area, 0, length);
+         if (readLen < length) { //The actually read length is lower than the length
+@@ -1373,6 +1393,7 @@
+      */
+     protected static void parseContentTypeParams(ByteArrayInputStream pduDataStream,
+             SparseArray<Object> map, Integer length) {
++        if (length < 0 || length > pduDataStream.available()) throw new IllegalArgumentException("Invalid MMS parameters");
+         /**
+          * From wap-230-wsp-20010705-a.pdf
+          * Parameter = Typed-parameter | Untyped-parameter
+@@ -1399,6 +1420,7 @@
+         int lastLen = length;
+         while (0 < lastLen) {
+             int param = pduDataStream.read();
++            if (param == -1) throw new IllegalArgumentException("Truncated MMS parameters");
+             assert (-1 != param);
+             lastLen--;
+ 
+@@ -1496,7 +1518,7 @@
+                             map.put(PduPart.P_CHARSET, charsetInt);
+                         } catch (UnsupportedEncodingException e) {
+                             // Not a well-known charset, use "*".
+-                            Log.e(LOG_TAG, Arrays.toString(charsetStr), e);
++                            Log.e(LOG_TAG, "Unsupported MMS charset");
+                             map.put(PduPart.P_CHARSET, CharacterSets.ANY_CHARSET);
+                         }
+                     } else {
+@@ -1627,6 +1649,7 @@
+      */
+     protected boolean parsePartHeaders(ByteArrayInputStream pduDataStream,
+             PduPart part, int length) {
++        if (length < 0 || length > pduDataStream.available()) return false;
+         assert (null != pduDataStream);
+         assert (null != part);
+         assert (length > 0);
+@@ -1652,6 +1675,7 @@
+         int lastLen = length;
+         while (0 < lastLen) {
+             int header = pduDataStream.read();
++            if (header == -1) return false;
+             assert (-1 != header);
+             lastLen--;
+ 
+@@ -1730,6 +1754,7 @@
+                                 thisEndPos = pduDataStream.available();
+                                 if (thisStartPos - thisEndPos < len) {
+                                     int last = len - (thisStartPos - thisEndPos);
++                                    if (last < 0 || last > pduDataStream.available()) return false;
+                                     byte[] temp = new byte[last];
+                                     pduDataStream.read(temp, 0, last);
+                                 }
+@@ -1792,7 +1817,7 @@
+      * @return part position, THE_FIRST_PART when it's the
+      * first one, THE_LAST_PART when it's the last one.
+      */
+-    private static int checkPartPosition(PduPart part) {
++    private int checkPartPosition(PduPart part) {
+         assert (null != part);
+         if ((null == mTypeParam) &&
+                 (null == mStartParam)) {
+--- a/AOSP/mmslib/pdu/PduComposer.java
++++ b/app/src/main/java/com/example/pixelsms/mmslib/pdu/PduComposer.java
+@@ -15,7 +15,7 @@
+  * limitations under the License.
+  */
+ 
+-package com.android.messaging.mmslib.pdu;
++package com.example.pixelsms.mmslib.pdu;
+ 
+ import android.content.ContentResolver;
+ import android.content.Context;
+@@ -730,7 +730,8 @@
+             return PDU_COMPOSE_CONTENT_ERROR;
+         }
+ 
+-        // X-Mms-Report-Allowed Optional (not support)
++        // PixelSMS: explicitly encode the privacy choice on notification responses too.
++        appendHeader(PduHeaders.REPORT_ALLOWED);
+         return PDU_COMPOSE_SUCCESS;
+     }
+ 

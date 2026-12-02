@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security report
+    url: https://github.com/meamank/pixelsms/security/advisories/new
+    about: Report vulnerabilities privately instead of opening a public issue.
+  - name: F-Droid inclusion
+    url: https://gitlab.com/fdroid/rfp/-/issues
+    about: Track F-Droid packaging and inclusion in the F-Droid submission queue.

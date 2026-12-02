@@ -1,0 +1,9 @@
+AOSP Messaging MMS PDU codec
+Copyright 2007 Esmertec AG.
+Copyright The Android Open Source Project and the other authors named in the source file headers.
+Licensed under the Apache License, Version 2.0. See LICENSE.txt.
+
+Source: https://android.googlesource.com/platform/packages/apps/Messaging/+/de315b762312dd1a5d2bbd16e62ef2bd123f61e5/
+
+PixelSMS changes: package relocation, parser bounds/recursion checks, per-instance parsing state, receipt-based relative expiry, redacted charset error logging, and explicit report-allowed field on M-NotifyResp.ind.
+Legacy PduPersister and networking code are not included.

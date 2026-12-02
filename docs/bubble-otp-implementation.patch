@@ -1,0 +1,1532 @@
+--- a/app/src/androidTest/java/com/example/pixelsms/data/messages/TelephonyMessageRepositoryTest.kt
++++ b/app/src/androidTest/java/com/example/pixelsms/data/messages/TelephonyMessageRepositoryTest.kt
+@@ -133,6 +133,27 @@
+         assertTrue(p.queryCount < 40)
+     }
+ 
++    @Test fun simMetadataAndConfirmedDeliveryAreMappedWithoutInventingMissingValues() = withProvider { p, _ ->
++        p.sms(1, 3000, type = 2); p.sms(2, 2000, type = 2); p.sms(3, 1000, type = 2)
++        p.db.execSQL("UPDATE sms SET status=0, sub_id=7, date_sent=2500, address='+12025550123' WHERE _id=1")
++        p.db.execSQL("UPDATE sms SET status=NULL, sub_id=NULL WHERE _id=2")
++        p.db.execSQL("UPDATE sms SET status=32 WHERE _id=3")
++        val repo = TelephonyMessageRepository(ContentResolver.wrap(p), simNames = { mapOf(7 to "Jio") }) { true }
++        val rows = repo.messages(1).items
++        assertEquals(MessageDelivery.DELIVERED, rows[0].delivery)
++        assertEquals("Jio", rows[0].simName)
++        assertEquals(2500L, rows[0].sentTimestampMillis)
++        assertEquals("+12025550123", rows[0].address)
++        assertEquals(MessageDelivery.SENT, rows[1].delivery)
++        assertNull(rows[1].simName)
++        assertEquals(MessageDelivery.DELIVERY_PENDING, rows[2].delivery)
++        p.mms(99, 4)
++        p.db.execSQL("UPDATE mms SET sub_id=NULL, date_sent=3 WHERE _id=99")
++        val mms = repo.messages(1).items.first { it.transport == MessageTransport.MMS }
++        assertNull(mms.simName)
++        assertEquals(3000L, mms.sentTimestampMillis)
++    }
++
+     private fun withProvider(block: suspend (MemoryProvider, TelephonyMessageRepository) -> Unit) = runBlocking {
+         val p = MemoryProvider()
+         try { block(p, TelephonyMessageRepository(ContentResolver.wrap(p)) { true }) } finally { p.db.close() }
+@@ -140,8 +161,8 @@
+ 
+     private class MemoryProvider : ContentProvider() {
+         val db = SQLiteDatabase.create(null).apply {
+-            execSQL("CREATE TABLE sms (_id INTEGER PRIMARY KEY, thread_id INTEGER, body TEXT, date INTEGER, read INTEGER, seen INTEGER DEFAULT 0, type INTEGER, status INTEGER DEFAULT -1, address TEXT DEFAULT 'BANK')")
+-            execSQL("CREATE TABLE mms (_id INTEGER PRIMARY KEY, thread_id INTEGER, date INTEGER, read INTEGER, seen INTEGER DEFAULT 0, msg_box INTEGER, m_type INTEGER, sub TEXT, sub_cs INTEGER DEFAULT 0, resp_st INTEGER DEFAULT 0)")
++            execSQL("CREATE TABLE sms (_id INTEGER PRIMARY KEY, thread_id INTEGER, body TEXT, date INTEGER, read INTEGER, seen INTEGER DEFAULT 0, type INTEGER, status INTEGER DEFAULT -1, address TEXT DEFAULT 'BANK', sub_id INTEGER DEFAULT -1, date_sent INTEGER DEFAULT 0, error_code INTEGER DEFAULT 0)")
++            execSQL("CREATE TABLE mms (_id INTEGER PRIMARY KEY, thread_id INTEGER, date INTEGER, read INTEGER, seen INTEGER DEFAULT 0, msg_box INTEGER, m_type INTEGER, sub TEXT, sub_cs INTEGER DEFAULT 0, resp_st INTEGER DEFAULT 0, sub_id INTEGER DEFAULT -1, date_sent INTEGER DEFAULT 0)")
+             execSQL("CREATE TABLE threads (_id INTEGER PRIMARY KEY, date INTEGER, snippet TEXT, snippet_cs INTEGER DEFAULT 0, recipient_ids TEXT, has_attachment INTEGER DEFAULT 0, message_count INTEGER DEFAULT 1)")
+             execSQL("CREATE TABLE canonical_addresses (_id INTEGER PRIMARY KEY, address TEXT)")
+             execSQL("INSERT INTO canonical_addresses VALUES (1, '+12025550123')")
+--- a/app/src/androidTest/java/com/example/pixelsms/data/sms/IncomingSmsNotifierTest.kt
++++ b/app/src/androidTest/java/com/example/pixelsms/data/sms/IncomingSmsNotifierTest.kt
+@@ -33,9 +33,9 @@
+         )
+ 
+         assertEquals(Notification.VISIBILITY_PRIVATE, notification.visibility)
+-        assertEquals("Sample sender", notification.extras.getCharSequence(Notification.EXTRA_TITLE))
++        assertEquals("123456", notification.extras.getCharSequence(Notification.EXTRA_TITLE))
+         assertEquals(
+-            "Test verification code 123456",
++            "OTP from Sample sender",
+             notification.extras.getCharSequence(Notification.EXTRA_TEXT)
+         )
+ 
+--- /dev/null
++++ b/app/src/androidTest/java/com/example/pixelsms/data/sms/OtpNotificationTest.kt
+@@ -0,0 +1,80 @@
++package com.example.pixelsms.data.sms
++
++import android.app.Notification
++import android.content.*
++import android.database.MatrixCursor
++import android.net.Uri
++import android.widget.FrameLayout
++import android.widget.TextView
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.platform.app.InstrumentationRegistry
++import com.example.pixelsms.R
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++
++@RunWith(AndroidJUnit4::class)
++class OtpNotificationTest {
++    private val context = InstrumentationRegistry.getInstrumentation().targetContext
++    @Test fun otpHasCompactExpandedAndHeadsUpLayoutsAndPrivateLockScreen() {
++        val notification = IncomingSmsNotifier(context).buildNotification(Uri.parse("content://sms/900000099"),
++            "BANK-TEST", "495071 is OTP for your test login", 1000)
++        assertEquals("495071", notification.extras.getCharSequence(Notification.EXTRA_TITLE))
++        assertEquals("OTP from BANK-TEST", notification.extras.getCharSequence(Notification.EXTRA_TEXT))
++        assertNotNull(notification.contentView); assertNotNull(notification.bigContentView); assertNotNull(notification.headsUpContentView)
++        assertEquals(Notification.VISIBILITY_PRIVATE, notification.visibility)
++        assertFalse(notification.publicVersion.extras.toString().contains("495071"))
++        assertTrue(notification.actions.isNullOrEmpty()) // Custom buttons appear once, not twice.
++        assertTrue(OtpNotificationActions.copyIntent(context, Uri.parse("content://sms/900000099")).isImmutable)
++        assertTrue(OtpNotificationActions.deleteIntent(context, Uri.parse("content://sms/900000099")).isImmutable)
++        InstrumentationRegistry.getInstrumentation().runOnMainSync {
++            val view = notification.contentView.apply(context, FrameLayout(context))
++            assertEquals("495071", view.findViewById<TextView>(R.id.otp_code).text.toString())
++        }
++        val notifier = IncomingSmsNotifier(context)
++        val uri = Uri.parse("content://sms/900000099")
++        notifier.dismissMessage(uri)
++        if (InstrumentationRegistry.getArguments().getString("otpPreview") == "true") {
++            assertTrue(notifier.showIncomingMessage(uri, "BANK-TEST", "495071 is OTP for your test login", System.currentTimeMillis()))
++            android.os.SystemClock.sleep(12_000)
++        }
++    }
++    @Test fun actionsRejectOtherProvidersSentMessagesAndDeniedAccessAndDeleteOnlyOtp() {
++        val provider = FakeProvider(); val resolver = ContentResolver.wrap(provider)
++        val uri = Uri.parse("content://sms/123")
++        assertNull(OtpNotificationActions.readCode(resolver, uri) { false })
++        assertNull(OtpNotificationActions.readCode(resolver, Uri.parse("content://evil/123")) { true })
++        assertEquals(0, provider.queries)
++        assertEquals("123456", OtpNotificationActions.readCode(resolver, uri) { true })
++        provider.type = 2
++        assertFalse(OtpNotificationActions.delete(resolver, uri) { true })
++        provider.type = 1; provider.body = "Account 123456 debited"
++        assertFalse(OtpNotificationActions.delete(resolver, uri) { true })
++        provider.body = "OTP is 123456"
++        assertTrue(OtpNotificationActions.delete(resolver, uri) { true })
++        assertEquals(uri, provider.deleted)
++        assertEquals("type = 1", provider.selection)
++    }
++    @Test fun deliveryDecoderAcceptsStatusReportsAndRejectsMalformedPayloads() {
++        // GSM SMS-STATUS-REPORT: SMSC, type, reference, recipient, two timestamps, status.
++        val hex = "0002010b912120550521f3621170027400006211700274000000"
++        val bytes = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
++        assertEquals(0, SmsDeliveredReceiver.decodeStatus(bytes, "3gpp"))
++        bytes[bytes.lastIndex] = 32
++        assertEquals(32, SmsDeliveredReceiver.decodeStatus(bytes, "3gpp"))
++        bytes[bytes.lastIndex] = 64
++        assertEquals(64, SmsDeliveredReceiver.decodeStatus(bytes, "3gpp"))
++        assertNull(SmsDeliveredReceiver.decodeStatus(byteArrayOf(1, 2), "3gpp"))
++        assertNull(SmsDeliveredReceiver.decodeStatus(bytes, "unrecognized"))
++    }
++    private class FakeProvider : ContentProvider() {
++        var queries=0; var type=1; var body="OTP is 123456"; var deleted: Uri?=null; var selection: String?=null
++        override fun onCreate()=true
++        override fun getType(uri: Uri)="text/plain"
++        override fun query(uri: Uri, projection: Array<out String>?, selection: String?, args: Array<out String>?, order: String?) =
++            MatrixCursor(arrayOf("body","type")).apply { queries++; addRow(arrayOf(body,type)) }
++        override fun delete(uri: Uri, selection: String?, args: Array<out String>?): Int { deleted=uri; this.selection=selection; return 1 }
++        override fun update(uri: Uri, values: ContentValues?, selection: String?, args: Array<out String>?)=0
++        override fun insert(uri: Uri, values: ContentValues?): Uri?=null
++    }
++}
+--- /dev/null
++++ b/app/src/androidTest/java/com/example/pixelsms/data/sms/OtpReceiveIntegrationTest.kt
+@@ -0,0 +1,61 @@
++package com.example.pixelsms.data.sms
++
++import android.content.ClipData
++import android.content.ClipboardManager
++import android.content.ContentUris
++import android.content.Intent
++import android.os.Build
++import android.os.SystemClock
++import android.provider.Telephony
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.platform.app.InstrumentationRegistry
++import com.example.pixelsms.MainActivity
++import org.junit.Assert.*
++import org.junit.Assume.assumeTrue
++import org.junit.Test
++import org.junit.runner.RunWith
++
++/** Opt-in, emulator-only test. A single exact synthetic SMS is injected separately by the harness. */
++@RunWith(AndroidJUnit4::class)
++class OtpReceiveIntegrationTest {
++    @Test fun incomingOtpCanBeCopiedThroughFocusedActivityAndDeletedThroughItsNotificationAction() {
++        assumeTrue(InstrumentationRegistry.getArguments().getString("otpIntegration") == "true" && Build.MODEL.startsWith("sdk_gphone"))
++        val instrumentation = InstrumentationRegistry.getInstrumentation()
++        val context = instrumentation.targetContext
++        assertTrue(SmsAccessChecker(context).checkAccess().canReadMessages)
++        val id = context.contentResolver.query(Telephony.Sms.CONTENT_URI, arrayOf("_id"),
++            "body = ? AND type = 1", arrayOf("PixelSMS emulator test OTP is 123456"), null)!!.use {
++            assertEquals("Expected one synthetic OTP message", 1, it.count)
++            it.moveToFirst(); it.getLong(0)
++        }
++        val uri = ContentUris.withAppendedId(Telephony.Sms.CONTENT_URI, id)
++        val foreground = instrumentation.startActivitySync(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
++        instrumentation.waitForIdleSync()
++        val clipboard = context.getSystemService(ClipboardManager::class.java)
++        val previous = clipboard.primaryClip
++        try {
++            clipboard.setPrimaryClip(ClipData.newPlainText("Test", "before-otp"))
++            OtpNotificationActions.copyIntent(context, uri).send()
++            val copyDeadline = SystemClock.elapsedRealtime() + 5000
++            var copied = false
++            do {
++                instrumentation.waitForIdleSync()
++                copied = clipboard.primaryClip?.getItemAt(0)?.text?.toString() == "123456"
++                if (!copied) SystemClock.sleep(100)
++            } while (!copied && SystemClock.elapsedRealtime() < copyDeadline)
++            assertTrue("The focused copy activity did not copy the OTP", copied)
++            OtpNotificationActions.deleteIntent(context, uri).send()
++            val deleteDeadline = SystemClock.elapsedRealtime() + 5000
++            var remaining: Int
++            do {
++                remaining = context.contentResolver.query(uri, arrayOf("_id"), null, null, null)!!.use { it.count }
++                if (remaining != 0) SystemClock.sleep(100)
++            } while (remaining != 0 && SystemClock.elapsedRealtime() < deleteDeadline)
++            assertEquals("The OTP notification action did not delete its SMS", 0, remaining)
++        } finally {
++            if (previous != null) clipboard.setPrimaryClip(previous)
++            else if (Build.VERSION.SDK_INT >= 28) clipboard.clearPrimaryClip()
++            instrumentation.runOnMainSync { foreground.finish() }
++        }
++    }
++}
+--- a/app/src/androidTest/java/com/example/pixelsms/data/sms/SmsSenderTest.kt
++++ b/app/src/androidTest/java/com/example/pixelsms/data/sms/SmsSenderTest.kt
+@@ -37,6 +37,7 @@
+     @After
+     fun tearDown() {
+         transport.sentIntents.forEach { it.cancel() }
++        transport.deliveryIntents.forEach { it.cancel() }
+         directory.deleteRecursively()
+     }
+ 
+@@ -175,6 +176,40 @@
+         assertTrue(attempts.all().single().partResults.isEmpty())
+     }
+ 
++    @Test fun multipartDeliveryNeedsConfirmedReportsForEveryPartAndSurvivesRoleLoss() = runBlocking {
++        transport.parts = listOf("first", "second"); transport.reports = true
++        val sender = sender(); sender.sendMessage(ADDRESS, BODY, 1)
++        val token = token()
++        assertEquals(2, transport.deliveryIntents.size)
++        if (Build.VERSION.SDK_INT >= 31) assertFalse(transport.deliveryIntents.first().isImmutable)
++        sender.handleDeliveryResult(token, 0, 0) // May arrive before the sent callbacks.
++        sender.handleSentResult(token, 0, Activity.RESULT_OK)
++        sender.handleSentResult(token, 1, Activity.RESULT_OK)
++        assertEquals(SmsMessageType.Sent, outbox.type)
++        assertEquals(32, outbox.deliveryStatus)
++        access = SmsAccessState(false, true, true, true)
++        assertThrows(SecurityException::class.java) { runBlocking { sender.handleDeliveryResult(token, 1, 0) } }
++        assertTrue(attempts.all().single().deliveryComplete)
++        access = SmsAccessState(true, true, true, true)
++        sender.reconcileSendResults()
++        assertEquals(0, outbox.deliveryStatus)
++        assertTrue(attempts.all().isEmpty())
++        assertEquals(1, transport.submitCount)
++    }
++
++    @Test fun pendingAndFailedDeliveryCannotBePresentedAsDelivered() = runBlocking {
++        transport.reports = true
++        val sender = sender(); sender.sendMessage(ADDRESS, BODY, 1); val token = token()
++        sender.handleSentResult(token, 0, Activity.RESULT_OK)
++        sender.handleDeliveryResult(token, 0, 32)
++        assertEquals(32, outbox.deliveryStatus)
++        sender.handleDeliveryResult(token, 0, 64)
++        assertEquals(64, outbox.deliveryStatus)
++        assertTrue(attempts.all().isEmpty())
++        sender.handleDeliveryResult(token, 0, 0)
++        assertEquals(64, outbox.deliveryStatus)
++    }
++
+     private fun sender(store: SmsSendAttemptStore = attempts) = SmsSender(
+         context, outbox, transport, store, { access }
+     )
+@@ -182,6 +217,9 @@
+     private fun token() = attempts.all().single().token
+ 
+     private class FakeOutbox : OutgoingSmsStore {
++        var deliveryStatus = -1
++        override fun markDeliveryPending(messageId: Long) { if (deliveryStatus == -1) deliveryStatus = 32 }
++        override fun markDelivery(messageId: Long, status: Int) { if (type == SmsMessageType.Sent) deliveryStatus = status }
+         var insertCount = 0
+         var type = SmsMessageType.Outbox
+         var errorCode = 0
+@@ -209,6 +247,14 @@
+     }
+ 
+     private class FakeTransport : SmsTransport {
++        var reports = false
++        override val supportsDeliveryReports get() = reports
++        var deliveryIntents = emptyList<PendingIntent>()
++        override fun submit(address: String, parts: List<String>, subscriptionId: Int,
++            sentIntents: List<PendingIntent>, deliveryIntents: List<PendingIntent>) {
++            this.deliveryIntents = deliveryIntents
++            submit(address, parts, subscriptionId, sentIntents)
++        }
+         var parts = listOf(BODY)
+         var submitCount = 0
+         var subscriptionId = -1
+--- /dev/null
++++ b/app/src/androidTest/java/com/example/pixelsms/ui/messages/BubbleInteractionTest.kt
+@@ -0,0 +1,62 @@
++package com.example.pixelsms.ui.messages
++
++import androidx.compose.ui.test.*
++import androidx.compose.ui.test.junit4.v2.createComposeRule
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import com.example.pixelsms.data.messages.*
++import com.example.pixelsms.ui.theme.PixelSmsTheme
++import org.junit.Rule
++import org.junit.Test
++import org.junit.runner.RunWith
++
++@RunWith(AndroidJUnit4::class)
++class BubbleInteractionTest {
++    @get:Rule val compose = createComposeRule()
++    @Test fun tapOpensSixActionsAndInfoOpensMetadataBottomSheet() {
++        show()
++        compose.onNodeWithText("Synthetic bubble").performClick()
++        for (name in listOf("Copy text", "Forward", "Set reminder", "Star", "Select messages", "Message details"))
++            compose.onNodeWithContentDescription(name).assertIsDisplayed()
++        capture("bubble-toolbar.png")
++        compose.onNodeWithContentDescription("Message details").performClick()
++        compose.onNodeWithText("Message Details").assertIsDisplayed()
++        compose.onNodeWithText("SIM: Jio").assertIsDisplayed()
++        compose.onNodeWithText("To: +12025550123").assertIsDisplayed()
++        compose.onNodeWithText("Delivery Status: Delivered").assertIsDisplayed()
++        capture("message-details.png")
++    }
++    @Test fun sentAndDeliveredTicksHaveDistinctAccessibleStates() {
++        compose.setContent { PixelSmsTheme { MessageBubble(ConversationMessage(1,77,"Test",1000,true,
++            delivery=MessageDelivery.SENT, simName="Jio")) } }
++        compose.waitForIdle()
++        compose.onNodeWithContentDescription("Sent").assertExists()
++        compose.onNodeWithContentDescription("Delivered").assertDoesNotExist()
++        compose.onNodeWithText("Jio").assertIsDisplayed()
++    }
++    @Test fun selectingMessageShowsContextActionsAndClearSelectionWorks() {
++        show(); compose.onNodeWithText("Synthetic bubble").performClick()
++        compose.onNodeWithContentDescription("Select messages").performClick()
++        compose.onNodeWithText("1 selected").assertIsDisplayed()
++        compose.onNodeWithContentDescription("Delete selected").performClick()
++        compose.onNodeWithText("Delete 1 messages?").assertIsDisplayed()
++        compose.onNodeWithText("Cancel").performClick()
++        compose.onNodeWithContentDescription("Clear selection").performClick()
++        compose.onNodeWithText("1 selected").assertDoesNotExist()
++    }
++    private fun capture(name: String) {
++        val instrumentation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
++        val bitmap = instrumentation.uiAutomation.takeScreenshot() ?: return
++        java.io.File(instrumentation.targetContext.cacheDir, name).outputStream().use {
++            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
++        }
++    }
++    private fun show() {
++        val message=StoredMessage(900000099,77,MessageTransport.SMS,"Synthetic bubble",1700000000000,true,true,
++            MessageDelivery.DELIVERED,subscriptionId=7,simName="Jio",sentTimestampMillis=1700000001000,address="+12025550123")
++        compose.setContent { PixelSmsTheme { ConversationScreen(77,ConversationUiState(
++            page=MessagePageState(items=listOf(message),initialLoading=false),
++            conversation=StoredThread(77,listOf("+12025550123"),"Synthetic bubble",1700000000000,false,false),
++            headerLoading=false,threadId=77),{},{},{}) } }
++        compose.waitForIdle()
++    }
++}
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -29,6 +29,9 @@
+         android:roundIcon="@mipmap/ic_launcher_round"
+         android:supportsRtl="true"
+         android:theme="@style/Theme.PixelSMS">
++        <activity android:name=".data.sms.OtpCopyActivity" android:exported="false"
++            android:theme="@style/Theme.PixelSMS.OtpCopy" android:excludeFromRecents="true" />
++        <receiver android:name=".data.sms.OtpDeleteReceiver" android:exported="false" />
+         <provider
+             android:name=".data.mms.MmsTransferProvider"
+             android:authorities="${applicationId}.mms-transfer"
+@@ -68,6 +71,7 @@
+             </intent-filter>
+         </receiver>
+ 
++        <receiver android:name=".data.sms.SmsDeliveredReceiver" android:exported="false" />
+         <receiver
+             android:name=".data.sms.SmsSentReceiver"
+             android:exported="false" />
+--- a/app/src/main/java/com/example/pixelsms/data/messages/MessageRepository.kt
++++ b/app/src/main/java/com/example/pixelsms/data/messages/MessageRepository.kt
+@@ -4,7 +4,7 @@
+ import kotlinx.coroutines.flow.Flow
+ 
+ enum class MessageTransport { SMS, MMS }
+-enum class MessageDelivery { RECEIVED, SENT, SENDING, FAILED, QUEUED, UNKNOWN, DOWNLOAD_PENDING, DELIVERY_FAILED, DELIVERY_PENDING }
++enum class MessageDelivery { RECEIVED, SENT, DELIVERED, SENDING, FAILED, QUEUED, UNKNOWN, DOWNLOAD_PENDING, DELIVERY_FAILED, DELIVERY_PENDING }
+ data class MessageKey(val timestampMillis: Long, val transport: MessageTransport, val id: Long)
+ data class ThreadKey(val timestampMillis: Long, val id: Long)
+ data class MessagePart(val uri: Uri, val mimeType: String, val name: String?)
+@@ -12,7 +12,10 @@
+     val id: Long, val threadId: Long, val transport: MessageTransport,
+     val body: String?, val timestampMillis: Long, val isRead: Boolean,
+     val isOutgoing: Boolean, val delivery: MessageDelivery,
+-    val attachments: List<MessagePart> = emptyList()
++    val attachments: List<MessagePart> = emptyList(),
++    val subscriptionId: Int = -1, val simName: String? = null,
++    val sentTimestampMillis: Long? = null, val address: String? = null,
++    val rawStatus: Int? = null, val errorCode: Int? = null
+ ) {
+     val key get() = MessageKey(timestampMillis, transport, id)
+     val identity get() = "${transport.name}-$id"
+--- a/app/src/main/java/com/example/pixelsms/data/messages/TelephonyMessageRepository.kt
++++ b/app/src/main/java/com/example/pixelsms/data/messages/TelephonyMessageRepository.kt
+@@ -25,10 +25,13 @@
+ /** Reads Android's combined thread index; message bodies/parts stay in the Telephony providers. */
+ class TelephonyMessageRepository internal constructor(
+     private val resolver: ContentResolver,
++    private val simNames: () -> Map<Int, String> = { emptyMap() },
+     private val checkAccess: () -> Boolean
+ ) : MessageRepository {
+     constructor(context: Context) : this(context.applicationContext.contentResolver,
+-        { SmsAccessChecker(context.applicationContext).checkAccess().let { it.canReadMessages } })
++        simNames = { com.example.pixelsms.data.sms.SimNames.read(context.applicationContext) },
++        checkAccess = { SmsAccessChecker(context.applicationContext).checkAccess().canReadMessages })
++
+ 
+     override val changes: Flow<Unit> = callbackFlow {
+         requireAccess()
+@@ -229,41 +232,49 @@
+     }
+ 
+     private suspend fun readSms(threadId: Long, before: MessageKey?, limit: Int): List<StoredMessage> {
++        val names = simNames()
+         val (boundary, args) = boundary(before, MessageTransport.SMS)
+         return query(Telephony.Sms.CONTENT_URI,
+-            arrayOf("_id", "thread_id", "body", "date", "read", "type", "status"),
++            arrayOf("_id", "thread_id", "body", "date", "read", "type", "status", "sub_id", "date_sent", "address", "error_code"),
+             "thread_id = ? AND type IN (1,2,4,5,6)$boundary", arrayOf(threadId.toString(), *args), "date DESC, _id DESC").use {
+             buildList {
+                 while (size < limit && it.moveToNext()) {
+                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                     val type = it.getInt(5)
++                    val status = if (it.isNull(6)) Telephony.Sms.STATUS_NONE else it.getInt(6)
++                    val subscription = if (it.isNull(7)) -1 else it.getInt(7)
+                     add(StoredMessage(it.getLong(0), it.getLong(1), MessageTransport.SMS, it.stringOrNull(2),
+                         it.getLong(3), it.getInt(4) != 0, type != 1, when (type) {
+                             1 -> MessageDelivery.RECEIVED
+                             2 -> when {
+-                                it.getInt(6) >= Telephony.Sms.STATUS_FAILED -> MessageDelivery.DELIVERY_FAILED
+-                                it.getInt(6) >= Telephony.Sms.STATUS_PENDING -> MessageDelivery.DELIVERY_PENDING
++                                status >= Telephony.Sms.STATUS_FAILED -> MessageDelivery.DELIVERY_FAILED
++                                status >= Telephony.Sms.STATUS_PENDING -> MessageDelivery.DELIVERY_PENDING
++                                status == Telephony.Sms.STATUS_COMPLETE -> MessageDelivery.DELIVERED
+                                 else -> MessageDelivery.SENT
+                             }
+                             4 -> MessageDelivery.SENDING
+                             5 -> MessageDelivery.FAILED; 6 -> MessageDelivery.QUEUED; else -> MessageDelivery.UNKNOWN
+-                        }))
++                        }, subscriptionId = subscription,
++                        simName = com.example.pixelsms.data.sms.SimNames.label(subscription, names),
++                        sentTimestampMillis = it.getLong(8).takeIf { time -> time > 0 },
++                        address = it.stringOrNull(9), rawStatus = status, errorCode = it.getInt(10)))
+                 }
+             }
+         }
+     }
+ 
+     private suspend fun readMms(threadId: Long, before: MessageKey?, limit: Int): List<StoredMessage> {
++        val names = simNames()
+         val (boundary, args) = boundary(before, MessageTransport.MMS)
+         val rows = query(Telephony.Mms.CONTENT_URI,
+-            arrayOf("_id", "thread_id", "date", "read", "msg_box", "m_type", "sub", "sub_cs", "resp_st"),
++            arrayOf("_id", "thread_id", "date", "read", "msg_box", "m_type", "sub", "sub_cs", "resp_st", "sub_id", "date_sent"),
+             "thread_id = ? AND msg_box IN (1,2,4) AND m_type IN (128,130,132)$boundary",
+             arrayOf(threadId.toString(), *args), "date DESC, _id DESC").use {
+             buildList {
+                 while (size < limit && it.moveToNext()) {
+                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                     add(MmsRow(it.getLong(0), it.getLong(1), it.getLong(2) * 1000L, it.getInt(3) != 0,
+-                        it.getInt(4), it.getInt(5), decodeHeader(it.stringOrNull(6), it.getInt(7)), it.getInt(8)))
++                        it.getInt(4), it.getInt(5), decodeHeader(it.stringOrNull(6), it.getInt(7)), it.getInt(8), if (it.isNull(9)) -1 else it.getInt(9), it.getLong(10) * 1000L))
+                 }
+             }
+         }
+@@ -296,7 +307,9 @@
+                     row.box == 2 -> MessageDelivery.SENT
+                     row.responseStatus > 128 -> MessageDelivery.FAILED
+                     else -> MessageDelivery.SENDING
+-                }, parts)
++                }, parts, subscriptionId = row.subscriptionId,
++                simName = com.example.pixelsms.data.sms.SimNames.label(row.subscriptionId, names),
++                sentTimestampMillis = row.sentDate.takeIf { it > 0 })
+         }
+     }
+ 
+@@ -353,7 +366,7 @@
+     private data class ThreadRow(val id: Long, val date: Long, val snippet: String?, val charset: Int,
+         val recipients: List<Long>, val attachments: Boolean)
+     private data class MmsRow(val id: Long, val threadId: Long, val date: Long, val read: Boolean,
+-        val box: Int, val type: Int, val subject: String?, val responseStatus: Int)
++        val box: Int, val type: Int, val subject: String?, val responseStatus: Int, val subscriptionId: Int, val sentDate: Long)
+     companion object {
+         fun isMessageUri(uri: Uri): Boolean = uri.scheme == "content" && uri.authority in setOf("sms", "mms") &&
+             uri.query == null && uri.fragment == null && uri.pathSegments.size == 1 &&
+--- a/app/src/main/java/com/example/pixelsms/data/sms/IncomingSmsNotifier.kt
++++ b/app/src/main/java/com/example/pixelsms/data/sms/IncomingSmsNotifier.kt
+@@ -10,6 +10,8 @@
+ import android.content.pm.PackageManager
+ import android.net.Uri
+ import android.os.Build
++import android.widget.RemoteViews
++import com.example.pixelsms.ui.messages.OtpExtractor
+ import androidx.core.app.NotificationCompat
+ import androidx.core.app.NotificationManagerCompat
+ import androidx.core.content.ContextCompat
+@@ -104,10 +106,11 @@
+             .setContentText(applicationContext.getString(R.string.sms_notification_new_message))
+             .build()
+ 
++        val otp = if (messageUri.authority == "sms") OtpExtractor.extract(body) else null
+         return NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+             .setSmallIcon(R.drawable.ic_sms_notification)
+-            .setContentTitle(address)
+-            .setContentText(body)
++            .setContentTitle(otp ?: address)
++            .setContentText(if (otp != null) "OTP from $address" else body)
+             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+             .setPriority(NotificationCompat.PRIORITY_HIGH)
+@@ -120,6 +123,21 @@
+             .setAutoCancel(true)
+             .setOnlyAlertOnce(true)
+             .apply {
++                if (otp != null) {
++                    val copy = OtpNotificationActions.copyIntent(applicationContext, messageUri)
++                    val delete = OtpNotificationActions.deleteIntent(applicationContext, messageUri)
++                    fun compact() = RemoteViews(applicationContext.packageName, R.layout.notification_otp).apply {
++                        setTextViewText(R.id.otp_code, otp)
++                        setTextViewText(R.id.otp_sender, "OTP from $address")
++                        setOnClickPendingIntent(R.id.otp_copy, copy)
++                        setOnClickPendingIntent(R.id.otp_delete, delete)
++                    }
++                    setStyle(NotificationCompat.DecoratedCustomViewStyle())
++                    setCustomContentView(compact())
++                    setCustomBigContentView(compact())
++                    setCustomHeadsUpContentView(compact())
++                    setAllowSystemGeneratedContextualActions(false)
++                }
+                 if (retryIntent != null) addAction(0,
+                     applicationContext.getString(R.string.mms_retry), retryIntent)
+             }
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/data/sms/OtpCopyActivity.kt
+@@ -0,0 +1,37 @@
++package com.example.pixelsms.data.sms
++
++import android.os.Bundle
++import android.view.WindowManager
++import android.widget.Toast
++import androidx.activity.ComponentActivity
++import androidx.lifecycle.lifecycleScope
++import com.example.pixelsms.core.util.MessageClipboard
++import kotlinx.coroutines.*
++
++/** A focused activity is required for reliable clipboard access on modern Android. */
++class OtpCopyActivity : ComponentActivity() {
++    private var started = false
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
++        if (intent.action != OtpNotificationActions.COPY || intent.data == null) finish()
++    }
++    override fun onWindowFocusChanged(hasFocus: Boolean) {
++        super.onWindowFocusChanged(hasFocus)
++        if (!hasFocus || started || isFinishing) return
++        started = true
++        val uri = intent.data ?: return finish()
++        lifecycleScope.launch {
++            val code = withContext(Dispatchers.IO) {
++                try { OtpNotificationActions.readCode(contentResolver, uri) {
++                    SmsAccessChecker(this@OtpCopyActivity).checkAccess().canReadMessages
++                } } catch (_: Exception) { null }
++            }
++            if (code != null) {
++                MessageClipboard.copy(this@OtpCopyActivity, "Verification code", code)
++                Toast.makeText(this@OtpCopyActivity, "Code copied", Toast.LENGTH_SHORT).show()
++            } else Toast.makeText(this@OtpCopyActivity, "Code unavailable. Open PixelSMS to check SMS access.", Toast.LENGTH_SHORT).show()
++            finish()
++        }
++    }
++}
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/data/sms/OtpDeleteReceiver.kt
+@@ -0,0 +1,25 @@
++package com.example.pixelsms.data.sms
++
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import kotlinx.coroutines.*
++
++/** Private immutable notification action; deletes only the incoming OTP message that was tapped. */
++class OtpDeleteReceiver : BroadcastReceiver() {
++    override fun onReceive(context: Context, intent: Intent) {
++        if (intent.action != OtpNotificationActions.DELETE) return
++        val uri = intent.data ?: return
++        val pending = goAsync()
++        scope.launch {
++            try {
++                val checker = SmsAccessChecker(context.applicationContext)
++                if (OtpNotificationActions.delete(context.contentResolver, uri) { checker.checkAccess().canReadMessages }) {
++                    IncomingSmsNotifier(context).dismissMessage(uri)
++                }
++            } catch (_: Exception) { /* Role loss or an already deleted message: no other row is touched. */ }
++            finally { pending.finish() }
++        }
++    }
++    companion object { private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO) }
++}
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/data/sms/OtpNotificationActions.kt
+@@ -0,0 +1,32 @@
++package com.example.pixelsms.data.sms
++
++import android.app.PendingIntent
++import android.content.ContentResolver
++import android.content.Context
++import android.content.Intent
++import android.net.Uri
++import com.example.pixelsms.data.messages.TelephonyMessageRepository
++import com.example.pixelsms.ui.messages.OtpExtractor
++
++/** Read the code from the provider at the moment of use, not from caller extras or a local cache. */
++object OtpNotificationActions {
++    const val COPY = "com.example.pixelsms.action.COPY_OTP"
++    const val DELETE = "com.example.pixelsms.action.DELETE_OTP"
++    fun copyIntent(context: Context, uri: Uri): PendingIntent = PendingIntent.getActivity(context, 0,
++        Intent(context, OtpCopyActivity::class.java).setAction(COPY).setData(uri),
++        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
++    fun deleteIntent(context: Context, uri: Uri): PendingIntent = PendingIntent.getBroadcast(context, 0,
++        Intent(context, OtpDeleteReceiver::class.java).setAction(DELETE).setData(uri),
++        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
++
++    internal fun delete(resolver: ContentResolver, uri: Uri, canRead: () -> Boolean): Boolean {
++        if (readCode(resolver, uri, canRead) == null || !canRead()) return false
++        return resolver.delete(uri, "type = 1", null) > 0
++    }
++    internal fun readCode(resolver: ContentResolver, uri: Uri, canRead: () -> Boolean): String? {
++        if (!TelephonyMessageRepository.isMessageUri(uri) || uri.authority != "sms" || !canRead()) return null
++        return resolver.query(uri, arrayOf("body", "type"), null, null, null)?.use {
++            if (it.moveToFirst() && it.getInt(1) == 1) OtpExtractor.extract(it.getString(0).orEmpty()) else null
++        }
++    }
++}
+--- a/app/src/main/java/com/example/pixelsms/data/sms/OutgoingSmsStore.kt
++++ b/app/src/main/java/com/example/pixelsms/data/sms/OutgoingSmsStore.kt
+@@ -11,6 +11,8 @@
+ internal interface OutgoingSmsStore {
+     fun insertOutbox(address: String, body: String, subscriptionId: Int): Uri
+     fun markSent(messageId: Long)
++    fun markDeliveryPending(messageId: Long) {}
++    fun markDelivery(messageId: Long, status: Int) {}
+     fun markFailed(messageId: Long, errorCode: Int)
+ }
+ 
+@@ -49,6 +51,17 @@
+         })
+     }
+ 
++    override fun markDeliveryPending(messageId: Long) {
++        contentResolver.update(ContentUris.withAppendedId(Telephony.Sms.CONTENT_URI, messageId),
++            ContentValues().apply { put(Telephony.Sms.STATUS, Telephony.Sms.STATUS_PENDING) },
++            "type = 2 AND status = ?", arrayOf(Telephony.Sms.STATUS_NONE.toString()))
++    }
++    override fun markDelivery(messageId: Long, status: Int) {
++        contentResolver.update(ContentUris.withAppendedId(Telephony.Sms.CONTENT_URI, messageId),
++            ContentValues().apply { put(Telephony.Sms.STATUS, status) },
++            "type = 2 AND status != 0", null)
++    }
++
+     private fun updateOutbox(messageId: Long, values: ContentValues) {
+         // Never let late callbacks overwrite a deleted, failed, or already-sent message.
+         contentResolver.update(
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/data/sms/SimNames.kt
+@@ -0,0 +1,17 @@
++package com.example.pixelsms.data.sms
++
++import android.Manifest
++import android.content.Context
++import android.content.pm.PackageManager
++import android.telephony.SubscriptionManager
++import androidx.core.content.ContextCompat
++
++object SimNames {
++    fun read(context: Context): Map<Int, String> = try {
++        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED)
++            emptyMap()
++        else context.getSystemService(SubscriptionManager::class.java).activeSubscriptionInfoList.orEmpty()
++            .associate { it.subscriptionId to it.displayName.toString() }
++    } catch (_: SecurityException) { emptyMap() }
++    fun label(id: Int, names: Map<Int, String>): String? = names[id] ?: if (id >= 0) "SIM · $id" else null
++}
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/data/sms/SmsDeliveredReceiver.kt
+@@ -0,0 +1,54 @@
++package com.example.pixelsms.data.sms
++
++import android.app.PendingIntent
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import android.net.Uri
++import android.os.Build
++import android.telephony.SmsMessage
++import kotlinx.coroutines.*
++
++/** Private delivery-report capability. Payload is supplied by telephony, never an exported broadcast. */
++class SmsDeliveredReceiver : BroadcastReceiver() {
++    override fun onReceive(context: Context, intent: Intent) {
++        if (intent.action != ACTION || intent.data?.scheme != "pixelsms-delivery" || intent.data?.authority != "report") return
++        val path = intent.data?.pathSegments ?: return
++        if (path.size != 2) return
++        val index = path[1].toIntOrNull() ?: return
++        val pdu = intent.getByteArrayExtra("pdu")?.takeIf { it.size in 1..4096 } ?: return
++        val status = decodeStatus(pdu, intent.getStringExtra("format")) ?: return
++        val pending = goAsync()
++        scope.launch {
++            try { SmsSender(context.applicationContext).handleDeliveryResult(path[0], index, status) }
++            catch (exception: CancellationException) { throw exception }
++            catch (_: Exception) { /* Saved outcomes reconcile when access is restored. */ }
++            finally { pending.finish() }
++        }
++    }
++    companion object {
++        internal fun decodeStatus(pdu: ByteArray, format: String?): Int? = try {
++            if (pdu.size !in 1..4096 || (format != null && format !in setOf("3gpp", "3gpp2"))) null
++            else {
++                @Suppress("DEPRECATION")
++                val report = if (format != null) SmsMessage.createFromPdu(pdu, format) else SmsMessage.createFromPdu(pdu)
++                val raw = report?.status
++                if (report?.isStatusReportMessage != true || raw == null || raw < 0) null
++                else if (format == "3gpp2" && raw != 0) {
++                    if ((raw ushr 8) and 3 == 3) 64 else 32
++                } else raw
++            }
++        } catch (_: RuntimeException) { null }
++        private const val ACTION = "com.example.pixelsms.action.SMS_DELIVERED"
++        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++        private fun intent(context: Context, token: String, part: Int) = Intent(context, SmsDeliveredReceiver::class.java)
++            .setAction(ACTION).setData(Uri.parse("pixelsms-delivery://report/$token/$part"))
++        internal fun pendingIntent(context: Context, token: String, part: Int): PendingIntent = PendingIntent.getBroadcast(
++            context, 0, intent(context, token, part), PendingIntent.FLAG_UPDATE_CURRENT or
++                if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
++        internal fun cancel(context: Context, token: String, count: Int) {
++            for (part in 0 until count) PendingIntent.getBroadcast(context, 0, intent(context, token, part),
++                PendingIntent.FLAG_NO_CREATE or if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)?.cancel()
++        }
++    }
++}
+--- a/app/src/main/java/com/example/pixelsms/data/sms/SmsSendAttempt.kt
++++ b/app/src/main/java/com/example/pixelsms/data/sms/SmsSendAttempt.kt
+@@ -7,11 +7,24 @@
+     val token: String,
+     val messageId: Long,
+     val partCount: Int,
+-    val partResults: Map<Int, Int> = emptyMap()
++    val partResults: Map<Int, Int> = emptyMap(),
++    val deliveryRequested: Boolean = false,
++    val deliveryResults: Map<Int, Int> = emptyMap(),
++    val createdAtMillis: Long = System.currentTimeMillis()
+ ) {
+     val isComplete: Boolean get() = partResults.size == partCount
+     val failureCode: Int?
+         get() = partResults.toSortedMap().values.firstOrNull { it != Activity.RESULT_OK }
++
++    val deliveryComplete: Boolean get() = deliveryResults.size == partCount && deliveryResults.values.all { it == 0 }
++    val deliveryFinal: Boolean get() = deliveryResults.size == partCount && deliveryResults.values.all { it < 32 }
++    val deliveryFailed: Boolean get() = deliveryResults.values.any { it >= 64 }
++    fun recordDelivery(partIndex: Int, status: Int): SmsSendAttempt {
++        require(partIndex in 0 until partCount && status >= 0)
++        val previous = deliveryResults[partIndex]
++        if (previous != null && (previous < 32 || previous >= 64)) return this
++        return copy(deliveryResults = deliveryResults + (partIndex to status))
++    }
+ 
+     fun recordResult(partIndex: Int, resultCode: Int): SmsSendAttempt {
+         require(partIndex in 0 until partCount) { "Invalid SMS part index" }
+--- a/app/src/main/java/com/example/pixelsms/data/sms/SmsSendAttemptStore.kt
++++ b/app/src/main/java/com/example/pixelsms/data/sms/SmsSendAttemptStore.kt
+@@ -30,6 +30,13 @@
+             updated
+         }
+ 
++    fun recordDelivery(token: String, partIndex: Int, status: Int): SmsSendAttempt? = synchronized(lock) {
++        if (!validToken(token) || status < 0) return@synchronized null
++        val attempt = read(token) ?: return@synchronized null
++        if (!attempt.deliveryRequested || partIndex !in 0 until attempt.partCount) return@synchronized null
++        attempt.recordDelivery(partIndex, status).also(::write)
++    }
++
+     fun all(): List<SmsSendAttempt> = synchronized(lock) {
+         directory.listFiles().orEmpty()
+             .map { it.name.removeSuffix(".bak") }
+@@ -54,7 +61,14 @@
+             require(index in 0 until partCount)
+             index to results.getInt(key)
+         }
+-        return SmsSendAttempt(token, json.getLong("messageId"), partCount, partResults)
++        val delivery = json.optJSONObject("deliveryResults") ?: JSONObject()
++        val deliveryResults = delivery.keys().asSequence().associate { key ->
++            val index = key.toInt(); require(index in 0 until partCount)
++            index to delivery.getInt(key).also { require(it >= 0) }
++        }
++        return SmsSendAttempt(token, json.getLong("messageId"), partCount, partResults,
++            json.optBoolean("deliveryRequested", false), deliveryResults,
++            json.optLong("createdAtMillis", System.currentTimeMillis()))
+     }
+ 
+     private fun write(attempt: SmsSendAttempt) {
+@@ -68,6 +82,11 @@
+             put("messageId", attempt.messageId)
+             put("partCount", attempt.partCount)
+             put("partResults", results)
++            put("deliveryRequested", attempt.deliveryRequested)
++            put("createdAtMillis", attempt.createdAtMillis)
++            put("deliveryResults", JSONObject().apply {
++                attempt.deliveryResults.forEach { (index, status) -> put(index.toString(), status) }
++            })
+         }
+         val atomicFile = AtomicFile(file(attempt.token))
+         val output = atomicFile.startWrite()
+--- a/app/src/main/java/com/example/pixelsms/data/sms/SmsSender.kt
++++ b/app/src/main/java/com/example/pixelsms/data/sms/SmsSender.kt
+@@ -50,7 +50,8 @@
+             val attempt = SmsSendAttempt(
+                 token = UUID.randomUUID().toString(),
+                 messageId = ContentUris.parseId(messageUri),
+-                partCount = parts.size
++                partCount = parts.size,
++                deliveryRequested = transport.supportsDeliveryReports
+             )
+             try {
+                 attempts.create(attempt)
+@@ -58,7 +59,8 @@
+                     sentIntent(attempt.token, partIndex)
+                 }
+                 requireSendAccess()
+-                transport.submit(destination, parts, subscriptionId, sentIntents)
++                transport.submit(destination, parts, subscriptionId, sentIntents,
++                    if (attempt.deliveryRequested) parts.indices.map { SmsDeliveredReceiver.pendingIntent(context, attempt.token, it) } else emptyList())
+             } catch (exception: Exception) {
+                 try {
+                     requireSendAccess()
+@@ -80,12 +82,20 @@
+             applyProgress(attempt)
+         }
+ 
++    internal suspend fun handleDeliveryResult(token: String, partIndex: Int, status: Int) = withContext(Dispatchers.IO) {
++        val attempt = attempts.recordDelivery(token, partIndex, status) ?: return@withContext
++        applyProgress(attempt)
++    }
++
+     /** Recovers saved callback outcomes only. It never submits or resends an SMS. */
+     suspend fun reconcileSendResults() = withContext(Dispatchers.IO) {
+         requireSendAccess()
+         for (attempt in attempts.all()) {
+             ensureActive()
+-            applyProgress(attempt)
++            if (System.currentTimeMillis() - attempt.createdAtMillis > 30L * 24 * 60 * 60 * 1000 && attempt.isComplete) {
++                SmsDeliveredReceiver.cancel(context, attempt.token, attempt.partCount)
++                attempts.remove(attempt.token)
++            } else applyProgress(attempt)
+         }
+     }
+ 
+@@ -97,7 +107,18 @@
+             attempt.isComplete -> outbox.markSent(attempt.messageId)
+             else -> return
+         }
+-        if (attempt.isComplete) attempts.remove(attempt.token)
++        if (!attempt.isComplete) return
++        if (failure == null && attempt.deliveryRequested) {
++            outbox.markDeliveryPending(attempt.messageId)
++            when {
++                attempt.deliveryFailed -> outbox.markDelivery(attempt.messageId, android.provider.Telephony.Sms.STATUS_FAILED)
++                attempt.deliveryComplete -> outbox.markDelivery(attempt.messageId, android.provider.Telephony.Sms.STATUS_COMPLETE)
++                attempt.deliveryFinal -> outbox.markDelivery(attempt.messageId, android.provider.Telephony.Sms.STATUS_NONE)
++                else -> return
++            }
++        }
++        SmsDeliveredReceiver.cancel(context, attempt.token, attempt.partCount)
++        attempts.remove(attempt.token)
+     }
+ 
+     private fun requireSendAccess() {
+--- a/app/src/main/java/com/example/pixelsms/data/sms/SmsTransport.kt
++++ b/app/src/main/java/com/example/pixelsms/data/sms/SmsTransport.kt
+@@ -9,6 +9,9 @@
+ import androidx.core.content.ContextCompat
+ 
+ internal interface SmsTransport {
++    val supportsDeliveryReports: Boolean get() = false
++    fun submit(address: String, parts: List<String>, subscriptionId: Int,
++        sentIntents: List<PendingIntent>, deliveryIntents: List<PendingIntent>) = submit(address, parts, subscriptionId, sentIntents)
+     fun divideMessage(body: String, subscriptionId: Int): List<String>
+     fun submit(
+         address: String,
+@@ -20,6 +23,7 @@
+ 
+ internal class AndroidSmsTransport(context: Context) : SmsTransport {
+     private val applicationContext = context.applicationContext
++    override val supportsDeliveryReports = true
+ 
+     override fun divideMessage(body: String, subscriptionId: Int): List<String> =
+         manager(subscriptionId).divideMessage(body)
+@@ -29,7 +33,10 @@
+         parts: List<String>,
+         subscriptionId: Int,
+         sentIntents: List<PendingIntent>
+-    ) {
++    ) = submit(address, parts, subscriptionId, sentIntents, emptyList())
++
++    override fun submit(address: String, parts: List<String>, subscriptionId: Int,
++        sentIntents: List<PendingIntent>, deliveryIntents: List<PendingIntent>) {
+         if (ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.SEND_SMS) !=
+             PackageManager.PERMISSION_GRANTED
+         ) {
+@@ -37,10 +44,10 @@
+         }
+         val manager = manager(subscriptionId)
+         if (parts.size == 1) {
+-            manager.sendTextMessage(address, null, parts.single(), sentIntents.single(), null)
++            manager.sendTextMessage(address, null, parts.single(), sentIntents.single(), deliveryIntents.singleOrNull())
+         } else {
+             manager.sendMultipartTextMessage(
+-                address, null, ArrayList(parts), ArrayList(sentIntents), null
++                address, null, ArrayList(parts), ArrayList(sentIntents), ArrayList(deliveryIntents).takeIf { it.isNotEmpty() }
+             )
+         }
+     }
+--- a/app/src/main/java/com/example/pixelsms/ui/app/PixelSmsApp.kt
++++ b/app/src/main/java/com/example/pixelsms/ui/app/PixelSmsApp.kt
+@@ -162,7 +162,8 @@
+                         accessBanner = accessBanner,
+                         onDeleteThread = conversationViewModel::deleteThread,
+                         onMarkUnread = conversationViewModel::markUnread,
+-                        onDeleteMessage = conversationViewModel::deleteMessage)
++                        onDeleteMessage = conversationViewModel::deleteMessage,
++                        onDeleteMessages = conversationViewModel::deleteMessages)
+                 }
+             }else{
+                 when(selectedDestination){
+--- a/app/src/main/java/com/example/pixelsms/ui/messages/ConversationAvatar.kt
++++ b/app/src/main/java/com/example/pixelsms/ui/messages/ConversationAvatar.kt
+@@ -27,10 +27,8 @@
+         val shapes = listOf(
+             MaterialShapes.Circle,
+             MaterialShapes.Cookie4Sided,
+-            MaterialShapes.Cookie9Sided,
+             MaterialShapes.Cookie7Sided,
+             MaterialShapes.Clover4Leaf,
+-            MaterialShapes.Clover8Leaf,
+             MaterialShapes.Ghostish,
+             MaterialShapes.Slanted
+         )
+--- a/app/src/main/java/com/example/pixelsms/ui/messages/ConversationMessage.kt
++++ b/app/src/main/java/com/example/pixelsms/ui/messages/ConversationMessage.kt
+@@ -12,7 +12,10 @@
+     val isOutgoing: Boolean,
+     val transport: MessageTransport = MessageTransport.SMS,
+     val delivery: MessageDelivery = if (isOutgoing) MessageDelivery.SENT else MessageDelivery.RECEIVED,
+-    val attachments: List<MessagePart> = emptyList()
++    val attachments: List<MessagePart> = emptyList(),
++    val subscriptionId: Int = -1, val simName: String? = null,
++    val sentTimestampMillis: Long? = null, val address: String? = null,
++    val rawStatus: Int? = null, val errorCode: Int? = null
+ ) {
+     val key get() = "${transport.name}-$id"
+ }
+--- a/app/src/main/java/com/example/pixelsms/ui/messages/ConversationScreen.kt
++++ b/app/src/main/java/com/example/pixelsms/ui/messages/ConversationScreen.kt
+@@ -39,13 +39,33 @@
+     accessBanner: @Composable () -> Unit = {},
+     onDeleteThread: () -> Unit = {},
+     onMarkUnread: () -> Unit = {},
+-    onDeleteMessage: (com.example.pixelsms.data.messages.StoredMessage) -> Unit = {}
++    onDeleteMessage: (com.example.pixelsms.data.messages.StoredMessage) -> Unit = {},
++    onDeleteMessages: (List<com.example.pixelsms.data.messages.StoredMessage>) -> Unit = { messages -> messages.forEach(onDeleteMessage) }
+ ) {
+     BackHandler(onBack = onBack)
+     var deleteThread by remember { mutableStateOf(false) }
+     var selectedMessage by remember { mutableStateOf<ConversationMessage?>(null) }
+-    var deleteMessage by remember { mutableStateOf<ConversationMessage?>(null) }
+     val context = LocalContext.current
++    val actionStore = remember { MessageActionStore(context) }
++    var starred by remember { mutableStateOf(actionStore.starred()) }
++    var infoMessage by remember { mutableStateOf<ConversationMessage?>(null) }
++    var selectedKeys by remember { mutableStateOf(emptySet<String>()) }
++    var confirmDeleteSelected by remember { mutableStateOf(false) }
++    val selectedMessages = state.page.items.filter { it.identity in selectedKeys }.sortedBy { it.timestampMillis }
++    fun forward(text: String, hasAttachments: Boolean = false) {
++        if (hasAttachments || text.isBlank()) {
++            android.widget.Toast.makeText(context, "Forwarding MMS attachments isn’t supported yet", android.widget.Toast.LENGTH_SHORT).show()
++            return
++        }
++        if (text.length > 16_000) {
++            android.widget.Toast.makeText(context, "Select fewer messages to forward", android.widget.Toast.LENGTH_SHORT).show()
++            return
++        }
++        context.startActivity(android.content.Intent(context, com.example.pixelsms.ui.compose.ComposeSmsActivity::class.java)
++            .setAction(android.content.Intent.ACTION_SENDTO).setData(android.net.Uri.parse("smsto:")).putExtra("sms_body", text))
++    }
++    BackHandler(enabled = selectedKeys.isNotEmpty()) { selectedKeys = emptySet() }
++    LaunchedEffect(state.page.items) { selectedKeys = selectedKeys.intersect(state.page.items.map { it.identity }.toSet()) }
+     val sender: SmsSendViewModel = viewModel(key = "sms-send-$threadId", factory = object : ViewModelProvider.Factory {
+         @Suppress("UNCHECKED_CAST")
+         override fun <T : ViewModel> create(modelClass: Class<T>): T = SmsSendViewModel(context) as T
+@@ -107,6 +127,16 @@
+                 ConversationTopBar(conversation, onBack, enabled = !state.readOnly && !state.actionBusy,
+                     onDelete = { deleteThread = true }, onMarkUnread = onMarkUnread)
+                 Box(Modifier.padding(horizontal = 16.dp)) { accessBanner() }
++                if (selectedKeys.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
++                    Text("${selectedKeys.size} selected", Modifier.weight(1f).padding(start = 16.dp))
++                    ActionIcon(R.drawable.copy, "Copy selected", {
++                        com.example.pixelsms.core.util.MessageClipboard.copy(context, "Messages", selectedMessages.joinToString("\n\n") { it.body.orEmpty() })
++                        selectedKeys = emptySet()
++                    })
++                    ActionIcon(R.drawable.forward, "Forward selected", { forward(selectedMessages.joinToString("\n\n") { it.body.orEmpty() }, selectedMessages.any { it.attachments.isNotEmpty() }); selectedKeys = emptySet() })
++                    ActionIcon(R.drawable.delete, "Delete selected", { confirmDeleteSelected = true }, !state.readOnly && !state.actionBusy)
++                    ActionIcon(R.drawable.close, "Clear selection", { selectedKeys = emptySet() })
++                }
+                 state.actionError?.let { Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error) }
+             }
+         },
+@@ -132,7 +162,30 @@
+         ) {
+             groups.forEach { (day, dayMessages) ->
+                 items(dayMessages, key = { "message-${it.key}" }) { message ->
+-                    MessageBubble(message, onLongClick = { selectedMessage = message })
++                    fun tap() {
++                        if (selectedKeys.isNotEmpty()) selectedKeys = if (message.key in selectedKeys) selectedKeys - message.key else selectedKeys + message.key
++                        else selectedMessage = message
++                    }
++                    MessageBubble(message, onLongClick = { tap() }, onClick = { tap() },
++                        selected = message.key in selectedKeys, starred = MessageActionStore.reference(message) in starred,
++                        actionPopup = {
++                            if (selectedMessage?.key == message.key) MessageActionPopup(message.isOutgoing,
++                                starred = MessageActionStore.reference(message) in starred, reminderEnabled = !state.readOnly,
++                                onDismiss = { selectedMessage = null },
++                                onCopy = { com.example.pixelsms.core.util.MessageClipboard.copy(context, "Message", message.body); selectedMessage = null },
++                                onForward = { forward(message.body, message.attachments.isNotEmpty()); selectedMessage = null },
++                                onReminder = {
++                                    selectedMessage = null
++                                    val manager = androidx.core.app.NotificationManagerCompat.from(context)
++                                    if (!manager.areNotificationsEnabled()) android.widget.Toast.makeText(context, "Enable PixelSMS notifications to receive reminders", android.widget.Toast.LENGTH_LONG).show()
++                                    else MessageReminders.pickTime(context, message) { time ->
++                                        android.widget.Toast.makeText(context, "Reminder set for ${AppDateTimeFormatter.formatDate(context, time)} ${AppDateTimeFormatter.formatTime(context, time)}", android.widget.Toast.LENGTH_LONG).show()
++                                    }
++                                },
++                                onStar = { starred = actionStore.toggleStar(MessageActionStore.reference(message)); selectedMessage = null },
++                                onSelect = { selectedKeys = setOf(message.key); selectedMessage = null },
++                                onInfo = { infoMessage = message; selectedMessage = null })
++                        })
+                 }
+                 item(key = "date-$day") {
+                     Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
+@@ -169,30 +222,13 @@
+         text = { Text("All SMS and MMS in this conversation will be permanently deleted from this phone.") },
+         confirmButton = { TextButton(onClick = { deleteThread = false; onDeleteThread() }) { Text("Delete") } },
+         dismissButton = { TextButton(onClick = { deleteThread = false }) { Text("Cancel") } })
+-    selectedMessage?.let { message ->
+-        AlertDialog(onDismissRequest = { selectedMessage = null }, title = { Text("Message") },
+-            text = { Column {
+-                if (message.body.isNotBlank()) TextButton(onClick = {
+-                    com.example.pixelsms.core.util.MessageClipboard.copy(context, "Message", message.body)
+-                    selectedMessage = null
+-                }) { Text("Copy text") }
+-                if (!state.readOnly && !state.actionBusy) {
+-                    if (message.body.isNotBlank() && canAddressReply) TextButton(onClick = {
+-                        draft = message.body; selectedMessage = null
+-                    }) { Text("Use text in composer") }
+-                    TextButton(onClick = { deleteMessage = message; selectedMessage = null }) { Text("Delete message") }
+-                }
+-            } }, confirmButton = { TextButton(onClick = { selectedMessage = null }) { Text("Close") } })
+-    }
+-    deleteMessage?.let { message ->
+-        AlertDialog(onDismissRequest = { deleteMessage = null }, title = { Text("Delete message?") },
+-            text = { Text("This message will be permanently deleted from this phone.") },
+-            confirmButton = { TextButton(onClick = {
+-                state.page.items.firstOrNull { it.identity == message.key }?.let(onDeleteMessage)
+-                deleteMessage = null
+-            }) { Text("Delete") } },
+-            dismissButton = { TextButton(onClick = { deleteMessage = null }) { Text("Cancel") } })
+-    }
++    infoMessage?.let { MessageDetailsSheet(it, conversation?.address.orEmpty()) { infoMessage = null } }
++    if (confirmDeleteSelected) AlertDialog(onDismissRequest = { confirmDeleteSelected = false },
++        title = { Text("Delete ${selectedKeys.size} messages?") }, text = { Text("These messages will be permanently deleted from this phone.") },
++        confirmButton = { TextButton(onClick = {
++            onDeleteMessages(selectedMessages); selectedKeys = emptySet(); confirmDeleteSelected = false
++        }) { Text("Delete") } }, dismissButton = { TextButton(onClick = { confirmDeleteSelected = false }) { Text("Cancel") } })
++
+ 
+ }
+ 
+--- a/app/src/main/java/com/example/pixelsms/ui/messages/ConversationViewModel.kt
++++ b/app/src/main/java/com/example/pixelsms/ui/messages/ConversationViewModel.kt
+@@ -26,6 +26,10 @@
+     private val action = MutableStateFlow(Action())
+     fun deleteThread() = mutate(close = true) { repository.deleteThread(it) }
+     fun markUnread() = mutate(close = true) { repository.markUnread(it) }
++    fun deleteMessages(messages: List<StoredMessage>) = mutate(close = false) { id ->
++        require(messages.all { it.threadId == id })
++        for (message in messages.distinctBy { it.identity }) repository.deleteMessage(message)
++    }
+     fun deleteMessage(message: StoredMessage) = mutate(close = false) { id ->
+         require(message.threadId == id)
+         repository.deleteMessage(message)
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/ui/messages/MessageActionPopup.kt
+@@ -0,0 +1,46 @@
++package com.example.pixelsms.ui.messages
++
++import androidx.compose.foundation.layout.*
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.material3.*
++import androidx.compose.runtime.Composable
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.res.painterResource
++import androidx.compose.ui.unit.*
++import androidx.compose.ui.window.*
++import com.example.pixelsms.R
++
++@Composable
++fun MessageActionPopup(outgoing: Boolean, starred: Boolean, reminderEnabled: Boolean,
++    onDismiss: () -> Unit, onCopy: () -> Unit, onForward: () -> Unit, onReminder: () -> Unit,
++    onStar: () -> Unit, onSelect: () -> Unit, onInfo: () -> Unit) {
++    Popup(popupPositionProvider = object : PopupPositionProvider {
++        override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection,
++            popupContentSize: IntSize): IntOffset {
++            val x = if (outgoing) anchorBounds.right - popupContentSize.width else anchorBounds.left
++            val y = if (anchorBounds.top >= popupContentSize.height + 12) anchorBounds.top - popupContentSize.height - 12 else anchorBounds.bottom + 12
++            return IntOffset(x.coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0)),
++                y.coerceIn(0, (windowSize.height - popupContentSize.height).coerceAtLeast(0)))
++        }
++    }, onDismissRequest = onDismiss, properties = PopupProperties(focusable = true)) {
++        Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.primaryContainer,
++            contentColor = MaterialTheme.colorScheme.onPrimaryContainer, shadowElevation = 6.dp) {
++            Row(Modifier.padding(4.dp)) {
++                ActionIcon(R.drawable.copy, "Copy text", onCopy)
++                ActionIcon(R.drawable.forward, "Forward", onForward)
++                ActionIcon(R.drawable.notification_bell, "Set reminder", onReminder, reminderEnabled)
++                ActionIcon(if (starred) R.drawable.star_filled else R.drawable.star_outline,
++                    if (starred) "Unstar" else "Star", onStar)
++                ActionIcon(R.drawable.select_message, "Select messages", onSelect)
++                ActionIcon(R.drawable.info, "Message details", onInfo)
++            }
++        }
++    }
++}
++
++@Composable
++internal fun ActionIcon(icon: Int, label: String, onClick: () -> Unit, enabled: Boolean = true) {
++    IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(48.dp)) {
++        Icon(painterResource(icon), label)
++    }
++}
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/ui/messages/MessageActionStore.kt
+@@ -0,0 +1,19 @@
++package com.example.pixelsms.ui.messages
++
++import android.content.Context
++
++/** User annotations only. Never stores SMS text, sender addresses, codes or attachments. */
++class MessageActionStore(context: Context) {
++    private val preferences = context.applicationContext.getSharedPreferences("message_actions", Context.MODE_PRIVATE)
++    fun starred(): Set<String> = preferences.getStringSet("starred", emptySet()).orEmpty().toSet()
++    fun toggleStar(reference: String): Set<String> = synchronized(lock) {
++        val values = starred().toMutableSet()
++        if (!values.remove(reference)) values.add(reference)
++        preferences.edit().putStringSet("starred", values).apply()
++        values.toSet()
++    }
++    companion object {
++        private val lock = Any()
++        fun reference(message: ConversationMessage) = "${message.key}:${message.timestampMillis}"
++    }
++}
+--- a/app/src/main/java/com/example/pixelsms/ui/messages/MessageBubble.kt
++++ b/app/src/main/java/com/example/pixelsms/ui/messages/MessageBubble.kt
+@@ -12,6 +12,11 @@
+ import androidx.compose.material3.Surface
+ import androidx.compose.material3.Text
+ import androidx.compose.material3.AssistChip
++import androidx.compose.material3.Icon
++import androidx.compose.foundation.BorderStroke
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.size
++import androidx.compose.ui.res.painterResource
+ import androidx.compose.runtime.remember
+ import androidx.compose.ui.text.buildAnnotatedString
+ import androidx.compose.ui.text.LinkAnnotation
+@@ -37,7 +42,11 @@
+ fun MessageBubble(
+     message: ConversationMessage,
+     modifier: Modifier = Modifier,
+-    onLongClick: (() -> Unit)? = null
++    onLongClick: (() -> Unit)? = null,
++    onClick: (() -> Unit)? = null,
++    selected: Boolean = false,
++    starred: Boolean = false,
++    actionPopup: @Composable () -> Unit = {}
+ ){
+     val context = LocalContext.current
+     BoxWithConstraints(
+@@ -52,7 +61,8 @@
+                                 else Alignment.CenterStart
+                 )
+                 .widthIn(max = bubbleMaxWidth)
+-                .then(if (onLongClick != null) Modifier.combinedClickable(onClick = {}, onLongClick = onLongClick) else Modifier),
++                .then(if (onClick != null || onLongClick != null) Modifier.combinedClickable(onClick = onClick ?: onLongClick ?: {}, onLongClick = onLongClick) else Modifier),
++            border = if (selected) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
+             shape = RoundedCornerShape(
+                 topStart = 24.dp,
+                 topEnd = 24.dp,
+@@ -108,21 +118,27 @@
+                     MessageDelivery.QUEUED -> R.string.messages_queued
+                     MessageDelivery.DOWNLOAD_PENDING -> R.string.messages_download_pending
+                     MessageDelivery.DELIVERY_FAILED -> R.string.messages_delivery_failed
+-                    MessageDelivery.DELIVERY_PENDING -> R.string.messages_delivery_pending
++                    MessageDelivery.DELIVERY_PENDING -> null
+                     else -> null
+                 }
+                 status?.let { Text(stringResource(it), style = MaterialTheme.typography.labelSmall,
+                     color = if (message.delivery in listOf(MessageDelivery.FAILED, MessageDelivery.DELIVERY_FAILED)) MaterialTheme.colorScheme.error
+                         else MaterialTheme.colorScheme.onSurfaceVariant) }
+-                Text(
+-                    text = AppDateTimeFormatter.formatTime(
+-                        context = context,
+-                        timestampMillis = message.timestampMillis
+-                    ),
+-                    modifier = Modifier.align(Alignment.End),
+-                    style = MaterialTheme.typography.labelSmall
+-                )
++                Row(modifier = Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(6.dp),
++                    verticalAlignment = Alignment.CenterVertically) {
++                    if (selected) Icon(painterResource(R.drawable.select_message), "Selected", Modifier.size(16.dp))
++                    if (starred) Icon(painterResource(R.drawable.star_filled), "Starred", Modifier.size(14.dp))
++                    Text(AppDateTimeFormatter.formatTime(context, message.timestampMillis), style = MaterialTheme.typography.labelSmall)
++                    Text(message.simName ?: "SIM unavailable", modifier = Modifier.weight(1f, fill = false),
++                        maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
++                        style = MaterialTheme.typography.labelSmall)
++                    if (message.isOutgoing && message.delivery in setOf(MessageDelivery.SENT, MessageDelivery.DELIVERY_PENDING, MessageDelivery.DELIVERED)) {
++                        Icon(painterResource(if (message.delivery == MessageDelivery.DELIVERED) R.drawable.done_all else R.drawable.check),
++                            if (message.delivery == MessageDelivery.DELIVERED) "Delivered" else "Sent", Modifier.size(16.dp))
++                    }
++                }
+             }
+         }
++        actionPopup()
+     }
+ }
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/ui/messages/MessageDetailsSheet.kt
+@@ -0,0 +1,64 @@
++package com.example.pixelsms.ui.messages
++
++import androidx.compose.foundation.layout.*
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material3.*
++import androidx.compose.runtime.Composable
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.unit.dp
++import com.example.pixelsms.core.util.AppDateTimeFormatter
++import com.example.pixelsms.core.util.MessageClipboard
++import com.example.pixelsms.data.messages.MessageDelivery
++
++fun deliveryLabel(value: MessageDelivery): String = when (value) {
++    MessageDelivery.RECEIVED -> "Received"
++    MessageDelivery.SENT -> "Sent"
++    MessageDelivery.DELIVERED -> "Delivered"
++    MessageDelivery.DELIVERY_PENDING -> "Sent · awaiting delivery report"
++    MessageDelivery.DELIVERY_FAILED -> "Delivery failed"
++    MessageDelivery.FAILED -> "Failed to send"
++    MessageDelivery.SENDING -> "Sending"
++    MessageDelivery.QUEUED -> "Queued"
++    MessageDelivery.DOWNLOAD_PENDING -> "Waiting for MMS download"
++    MessageDelivery.UNKNOWN -> "Unknown"
++}
++
++@OptIn(ExperimentalMaterial3Api::class)
++@Composable
++fun MessageDetailsSheet(message: ConversationMessage, threadAddress: String, onDismiss: () -> Unit) {
++    val context = LocalContext.current
++    fun date(time: Long) = "${AppDateTimeFormatter.formatDate(context, time)} at ${AppDateTimeFormatter.formatTime(context, time)}"
++    ModalBottomSheet(onDismissRequest = onDismiss) {
++        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)
++            .padding(bottom = 32.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
++            Text("Message Details", style = MaterialTheme.typography.headlineSmall)
++            Text("SIM: ${message.simName ?: "Unavailable"}", style = MaterialTheme.typography.bodyLarge)
++            val address = message.address?.takeIf { it.isNotBlank() } ?: threadAddress
++            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
++                val addressColor = MaterialTheme.colorScheme.primary
++                Text(androidx.compose.ui.text.buildAnnotatedString {
++                    append("${if (message.isOutgoing) "To" else if (message.address == null && ',' in threadAddress) "Participants" else "From"}: ")
++                    pushStyle(androidx.compose.ui.text.SpanStyle(color = addressColor))
++                    append(address.ifBlank { "Unknown sender" }); pop()
++                }, Modifier.weight(1f))
++                if (address.isNotBlank()) OutlinedButton(onClick = { MessageClipboard.copy(context, "Address", address) }) { Text("Copy") }
++            }
++            HorizontalDivider()
++            if (message.isOutgoing) {
++                val actual = message.sentTimestampMillis
++                Text(if (actual != null) "Sent: ${date(actual)}" else "Submitted: ${date(message.timestampMillis)}")
++            } else {
++                message.sentTimestampMillis?.let { Text("Sent: ${date(it)}") }
++                Text("Received: ${date(message.timestampMillis)}")
++            }
++            HorizontalDivider()
++            Text("Delivery Status: ${deliveryLabel(message.delivery)}")
++            HorizontalDivider()
++            Text("Type: ${message.transport.name}")
++            if (message.subscriptionId >= 0) Text("Subscription ID: ${message.subscriptionId}", style = MaterialTheme.typography.bodySmall)
++            if (message.errorCode != null && message.errorCode != 0) Text("Error code: ${message.errorCode}")
++        }
++    }
++}
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/ui/messages/MessageReminders.kt
+@@ -0,0 +1,76 @@
++package com.example.pixelsms.ui.messages
++
++import android.Manifest
++import android.app.*
++import android.content.Context
++import android.content.Intent
++import android.content.pm.PackageManager
++import android.net.Uri
++import android.os.Build
++import androidx.core.app.NotificationCompat
++import androidx.core.app.NotificationManagerCompat
++import androidx.core.content.ContextCompat
++import androidx.work.*
++import com.example.pixelsms.MainActivity
++import com.example.pixelsms.R
++import com.example.pixelsms.data.messages.TelephonyMessageRepository
++import com.example.pixelsms.data.sms.SmsAccessChecker
++import java.util.Calendar
++import java.util.concurrent.TimeUnit
++
++object MessageReminders {
++    fun pickTime(context: Context, message: ConversationMessage, onScheduled: (Long) -> Unit) {
++        val date = Calendar.getInstance().apply { add(Calendar.HOUR_OF_DAY, 1) }
++        DatePickerDialog(context, { _, year, month, day ->
++            TimePickerDialog(context, { _, hour, minute ->
++                date.set(year, month, day, hour, minute, 0); date.set(Calendar.MILLISECOND, 0)
++                if (date.timeInMillis <= System.currentTimeMillis()) {
++                    android.widget.Toast.makeText(context, "Choose a future date and time", android.widget.Toast.LENGTH_SHORT).show()
++                } else {
++                    schedule(context, message, date.timeInMillis)
++                    onScheduled(date.timeInMillis)
++                }
++            }, date.get(Calendar.HOUR_OF_DAY), date.get(Calendar.MINUTE), android.text.format.DateFormat.is24HourFormat(context)).show()
++        }, date.get(Calendar.YEAR), date.get(Calendar.MONTH), date.get(Calendar.DAY_OF_MONTH)).apply {
++            datePicker.minDate = System.currentTimeMillis()
++        }.show()
++    }
++    fun schedule(context: Context, message: ConversationMessage, at: Long) {
++        require(at > System.currentTimeMillis())
++        val uri = "content://${message.transport.name.lowercase(java.util.Locale.ROOT)}/${message.id}"
++        val request = OneTimeWorkRequestBuilder<MessageReminderWorker>()
++            .setInputData(workDataOf("uri" to uri, "date" to message.timestampMillis))
++            .setInitialDelay(at - System.currentTimeMillis(), TimeUnit.MILLISECONDS).build()
++        WorkManager.getInstance(context).enqueueUniqueWork("remind-${MessageActionStore.reference(message)}", ExistingWorkPolicy.REPLACE, request)
++    }
++}
++
++class MessageReminderWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
++    override suspend fun doWork(): Result {
++        val uri = inputData.getString("uri")?.let(Uri::parse) ?: return Result.failure()
++        if (!TelephonyMessageRepository.isMessageUri(uri)) return Result.failure()
++        val context = applicationContext
++        // Confirm the referenced row still exists when read access is available; never cache its body.
++        if (SmsAccessChecker(context).checkAccess().canReadMessages) {
++            try {
++                val exists = context.contentResolver.query(uri, arrayOf("date"), null, null, null)?.use {
++                    it.moveToFirst() && it.getLong(0) * (if (uri.authority == "mms") 1000L else 1L) == inputData.getLong("date", -1)
++                } == true
++                if (!exists) return Result.success()
++            } catch (_: SecurityException) { /* Generic reminder can still lead to access repair. */ }
++        }
++        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
++            return Result.success()
++        val manager = NotificationManagerCompat.from(context)
++        if (!manager.areNotificationsEnabled()) return Result.success()
++        if (Build.VERSION.SDK_INT >= 26) manager.createNotificationChannel(NotificationChannel("message_reminders", "Message reminders", NotificationManager.IMPORTANCE_DEFAULT))
++        val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java).setData(uri)
++            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
++        val notification = NotificationCompat.Builder(context, "message_reminders")
++            .setSmallIcon(R.drawable.ic_sms_notification).setContentTitle("Message reminder")
++            .setContentText("Open PixelSMS to view your saved message reminder.").setContentIntent(open)
++            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setAutoCancel(true).build()
++        try { manager.notify("reminder-$uri", 2, notification) } catch (_: SecurityException) { }
++        return Result.success()
++    }
++}
+--- a/app/src/main/java/com/example/pixelsms/ui/messages/OtpExtractor.kt
++++ b/app/src/main/java/com/example/pixelsms/ui/messages/OtpExtractor.kt
+@@ -3,6 +3,6 @@
+ /** Contextual OTP hints only; never treat arbitrary account digits or amounts as a code. */
+ object OtpExtractor {
+     private val after = Regex("""\b(?:OTP|verification code|one[- ]time (?:password|code)|security code|code)\s*(?:is|:|-)?\s*([0-9]{4,8})\b""", RegexOption.IGNORE_CASE)
+-    private val before = Regex("""\b([0-9]{4,8})\s+(?:is your|is the)\s+(?:OTP|verification code|one[- ]time (?:password|code)|security code|code)\b""", RegexOption.IGNORE_CASE)
++    private val before = Regex("""\b([0-9]{4,8})\s+(?:is your|is the|is)\s+(?:OTP|verification code|one[- ]time (?:password|code)|security code|code)\b""", RegexOption.IGNORE_CASE)
+     fun extract(body: String): String? = (after.find(body) ?: before.find(body))?.groupValues?.get(1)
+ }
+--- a/app/src/main/java/com/example/pixelsms/ui/messages/SmsUiMapper.kt
++++ b/app/src/main/java/com/example/pixelsms/ui/messages/SmsUiMapper.kt
+@@ -16,6 +16,7 @@
+         value.id, value.threadId,
+         value.body ?: if (value.delivery == MessageDelivery.DOWNLOAD_PENDING) ""
+             else if (value.attachments.isEmpty()) context.getString(R.string.messages_empty_body) else "",
+-        value.timestampMillis, value.isOutgoing, value.transport, value.delivery, value.attachments
++        value.timestampMillis, value.isOutgoing, value.transport, value.delivery, value.attachments, value.subscriptionId, value.simName,
++        value.sentTimestampMillis, value.address, value.rawStatus, value.errorCode
+     )
+ }
+--- /dev/null
++++ b/app/src/main/res/drawable/check.xml
+@@ -0,0 +1 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#FF000000" android:pathData="M9,16.2L4.8,12L3.4,13.4L9,19L21,7L19.6,5.6L9,16.2" /></vector>
+--- /dev/null
++++ b/app/src/main/res/drawable/close.xml
+@@ -0,0 +1 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#FF000000" android:pathData="M18.3,5.7L12,12L5.7,5.7L4.3,7.1L10.6,13.4L4.3,19.7L5.7,21.1L12,14.8L18.3,21.1L19.7,19.7L13.4,13.4L19.7,7.1L18.3,5.7" /></vector>
+--- /dev/null
++++ b/app/src/main/res/drawable/copy.xml
+@@ -0,0 +1 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#FF000000" android:pathData="M16,1H4C2.9,1 2,1.9 2,3V17H4V3H16V1 M19,5H8C6.9,5 6,5.9 6,7V21C6,22.1 6.9,23 8,23H19C20.1,23 21,22.1 21,21V7C21,5.9 20.1,5 19,5 M19,21H8V7H19V21" /></vector>
+--- /dev/null
++++ b/app/src/main/res/drawable/delete.xml
+@@ -0,0 +1 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#FF000000" android:pathData="M6,19C6,20.1 6.9,21 8,21H16C17.1,21 18,20.1 18,19V7H6V19 M19,4H15.5L14.5,3H9.5L8.5,4H5V6H19V4" /></vector>
+--- /dev/null
++++ b/app/src/main/res/drawable/done_all.xml
+@@ -0,0 +1 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#FF000000" android:pathData="M18,7L16.6,5.6L10.3,11.9L11.7,13.3L18,7 M22.2,5.6L11.7,16.2L7.5,12L6.1,13.4L11.7,19L23.6,7L22.2,5.6 M0.4,13.4L6,19L7.4,17.6L1.8,12L0.4,13.4" /></vector>
+--- /dev/null
++++ b/app/src/main/res/drawable/forward.xml
+@@ -0,0 +1 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#FF000000" android:pathData="M14,9V5L21,12L14,19V15C9,15 5.5,16.5 3,20C4,15 7,10 14,9" /></vector>
+--- /dev/null
++++ b/app/src/main/res/drawable/info.xml
+@@ -0,0 +1 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#FF000000" android:pathData="M11,17H13V11H11V17 M12,2A10,10 0,1 0,12 22A10,10 0,0 0,12 2 M12,20A8,8 0,1 1,12 4A8,8 0,0 1,12 20 M11,9H13V7H11V9" /></vector>
+--- /dev/null
++++ b/app/src/main/res/drawable/notification_bell.xml
+@@ -0,0 +1 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#FF000000" android:pathData="M12,22C13.1,22 14,21.1 14,20H10C10,21.1 10.9,22 12,22 M18,16V11C18,7.9 16.4,5.4 13.5,4.7V4C13.5,3.2 12.8,2.5 12,2.5C11.2,2.5 10.5,3.2 10.5,4V4.7C7.6,5.4 6,7.9 6,11V16L4,18V19H20V18L18,16 M16,17H8V11C8,8.5 9.5,6.5 12,6.5C14.5,6.5 16,8.5 16,11V17" /></vector>
+--- /dev/null
++++ b/app/src/main/res/drawable/select_message.xml
+@@ -0,0 +1 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#FF000000" android:pathData="M19,3H5C3.9,3 3,3.9 3,5V19C3,20.1 3.9,21 5,21H19C20.1,21 21,20.1 21,19V5C21,3.9 20.1,3 19,3 M19,19H5V5H19V19 M10,17L17,10L15.6,8.6L10,14.2L7.4,11.6L6,13L10,17" /></vector>
+--- /dev/null
++++ b/app/src/main/res/drawable/star_filled.xml
+@@ -0,0 +1 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#FF000000" android:pathData="M12,17.3L18.2,21L16.5,14L22,9.2L14.8,8.6L12,2L9.2,8.6L2,9.2L7.5,14L5.8,21L12,17.3" /></vector>
+--- /dev/null
++++ b/app/src/main/res/drawable/star_outline.xml
+@@ -0,0 +1 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#FF000000" android:pathData="M22,9.2L14.8,8.6L12,2L9.2,8.6L2,9.2L7.5,14L5.9,21L12,17.3L18.1,21L16.5,14L22,9.2 M12,15.4L8.8,17.3L9.6,13.6L6.7,11.1L10.5,10.8L12,7.3L13.5,10.8L17.3,11.1L14.4,13.6L15.2,17.3L12,15.4" /></vector>
+--- /dev/null
++++ b/app/src/main/res/layout/notification_otp.xml
+@@ -0,0 +1,19 @@
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
++    <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:orientation="vertical">
++        <TextView android:id="@+id/otp_code" android:layout_width="match_parent" android:layout_height="wrap_content"
++            android:textAppearance="@style/TextAppearance.Compat.Notification.Title" android:textSize="24sp" android:maxLines="1" />
++        <TextView android:id="@+id/otp_sender" android:layout_width="match_parent" android:layout_height="wrap_content"
++            android:textAppearance="@style/TextAppearance.Compat.Notification.Line2" android:textSize="12sp" android:maxLines="1" android:ellipsize="end" />
++    </LinearLayout>
++    <LinearLayout android:id="@+id/otp_copy" android:layout_width="52dp" android:layout_height="48dp"
++        android:gravity="center" android:orientation="vertical" android:contentDescription="Copy code">
++        <ImageView android:layout_width="24dp" android:layout_height="24dp" android:src="@drawable/copy" android:tint="#6A93FF" />
++        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Copy" android:textColor="#6A93FF" android:textSize="12sp" />
++    </LinearLayout>
++    <LinearLayout android:id="@+id/otp_delete" android:layout_width="52dp" android:layout_height="48dp"
++        android:gravity="center" android:orientation="vertical" android:contentDescription="Delete OTP message">
++        <ImageView android:layout_width="24dp" android:layout_height="24dp" android:src="@drawable/delete" android:tint="#6A93FF" />
++        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Delete" android:textColor="#6A93FF" android:textSize="12sp" />
++    </LinearLayout>
++</LinearLayout>
+--- a/app/src/main/res/values/themes.xml
++++ b/app/src/main/res/values/themes.xml
+@@ -2,4 +2,10 @@
+ <resources>
+ 
+     <style name="Theme.PixelSMS" parent="android:Theme.Material.Light.NoActionBar" />
++    <style name="Theme.PixelSMS.OtpCopy" parent="android:Theme.Material.Light.NoActionBar">
++        <item name="android:windowIsTranslucent">true</item>
++        <item name="android:windowBackground">@android:color/transparent</item>
++        <item name="android:backgroundDimEnabled">false</item>
++        <item name="android:windowNoTitle">true</item>
++    </style>
+ </resources>--- a/app/src/main/res/xml/backup_rules.xml
++++ b/app/src/main/res/xml/backup_rules.xml
+@@ -7,6 +7,7 @@
+ -->
+ <full-backup-content>
+     <exclude domain="sharedpref" path="sms_onboarding_device_choices.xml" />
++        <exclude domain="sharedpref" path="message_actions.xml" />
+     <!--
+    <include domain="sharedpref" path="."/>
+    <exclude domain="sharedpref" path="device.xml"/>
+--- a/app/src/main/res/xml/data_extraction_rules.xml
++++ b/app/src/main/res/xml/data_extraction_rules.xml
+@@ -6,6 +6,7 @@
+ <data-extraction-rules>
+     <cloud-backup>
+         <exclude domain="sharedpref" path="sms_onboarding_device_choices.xml" />
++        <exclude domain="sharedpref" path="message_actions.xml" />
+         <!-- TODO: Use <include> and <exclude> to control what is backed up.
+         <include .../>
+         <exclude .../>
+@@ -13,6 +14,7 @@
+     </cloud-backup>
+     <device-transfer>
+         <exclude domain="sharedpref" path="sms_onboarding_device_choices.xml" />
++        <exclude domain="sharedpref" path="message_actions.xml" />
+     </device-transfer>
+     <!--
+     <device-transfer>
+--- /dev/null
++++ b/app/src/test/java/com/example/pixelsms/data/sms/SmsDeliveryStateTest.kt
+@@ -0,0 +1,18 @@
++package com.example.pixelsms.data.sms
++import org.junit.Assert.*
++import org.junit.Test
++class SmsDeliveryStateTest {
++    @Test fun onlyConfirmedCompleteReportsMeanDelivered() {
++        var value = SmsSendAttempt("test", 1, 2, deliveryRequested = true)
++        value = value.recordDelivery(0, 0).recordDelivery(1, 32)
++        assertFalse(value.deliveryComplete)
++        assertTrue(value.recordDelivery(1, 0).deliveryComplete)
++        assertFalse(value.recordDelivery(1, 1).deliveryComplete)
++        assertTrue(value.recordDelivery(1, 64).deliveryFailed)
++    }
++    @Test fun terminalReportsIgnoreDuplicatesAndPendingReportsCanAdvance() {
++        val value = SmsSendAttempt("test", 1, 1, deliveryRequested = true).recordDelivery(0, 32).recordDelivery(0, 0)
++        assertEquals(value, value.recordDelivery(0, 64))
++        assertTrue(value.deliveryComplete)
++    }
++}

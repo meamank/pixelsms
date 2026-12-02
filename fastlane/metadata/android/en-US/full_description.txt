@@ -1,0 +1,57 @@
+Pixel SMS is a private, offline-first SMS and MMS messenger for Android.
+
+Your messages stay on your phone. Pixel SMS has no internet permission, no account, no cloud sync, no ads, no analytics, and no tracking. It cannot upload your conversations, contacts, attachments, or usage data because it has no network access at all.
+
+OFFLINE BY DESIGN
+
+* No android.permission.INTERNET in the app.
+* OTP detection, bank SMS parsing, merchant categories, reminders, and message classification all run on device.
+* Fonts, icons, bank logos, and rule files are bundled in the APK.
+* Works in airplane mode. MMS still uses your carrier's multimedia service, like any SMS app.
+* Links, email addresses, and phone numbers open only after you confirm.
+
+PRIVATE BY DESIGN
+
+* No sign-up, account, device fingerprint, or advertising ID.
+* No telemetry, crash reporting, or usage counting.
+* Messages, attachments, contacts cache, Finance data, and settings live in the app's private storage.
+* Android cloud backup is disabled for app data. Direct device-to-device transfer is still available.
+* Open source under GPL-3.0-or-later, so you can audit it and build it yourself.
+
+MESSAGING
+
+* SMS and MMS, including group MMS and picture, audio, and video attachments.
+* Dual-SIM support with per-SIM sending and a configurable default SIM.
+* Personal, Transactions, and Promotions categories, search, and unread filtering.
+* Long-press multi-select with mark read, select all, archive, delete, and undo.
+* Swipe actions, archived conversations, blocked senders, and per-conversation mute.
+* Drafts, scheduled sending, and a scheduled-message manager.
+* Delivery and read-state indicators.
+* OTP detection with one-tap copy from notifications and conversations.
+* Copy a sender's phone number from the conversation menu.
+* Confirmation before opening links, email addresses, and phone numbers.
+
+REMINDERS
+
+* Turn a message into a reminder, or create one manually.
+* Due notifications, search, filter, and sort.
+* Local evidence and message lookup for each reminder.
+
+FINANCE, FULLY OFFLINE
+
+* Builds an account and credit-card overview from bank SMS alerts.
+* Monthly spend, income, and transaction history.
+* Per-account and per-card detail screens, recharges, and merchant categories.
+* Cards or compact list layout for the Overview.
+* Optional biometric unlock for balances.
+* All parsing and categorisation happens on device.
+
+APPEARANCE
+
+* Material 3 design with light, dark, and system themes.
+* Grouped, Settings-style card lists across Finance and Settings.
+* Configurable notifications and per-conversation mute.
+
+Pixel SMS is a normal Android messaging app: set it as your default SMS app to receive and send messages. SMS and MMS are carried by your mobile operator and are not end-to-end encrypted; Pixel SMS protects what happens after a message reaches your phone.
+
+Requires Android 7.0 or newer.

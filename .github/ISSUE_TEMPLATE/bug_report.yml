@@ -1,0 +1,85 @@
+name: Bug report
+description: Report a reproducible problem in Pixel SMS
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve Pixel SMS. Please remove personal phone
+        numbers, message contents, and other private data from screenshots and
+        logs before posting.
+
+        For security issues, do **not** open a public issue. Use
+        https://github.com/meamank/pixelsms/security/advisories/new instead.
+
+  - type: input
+    id: version
+    attributes:
+      label: Pixel SMS version
+      description: Find it in Settings → About, or the APK filename.
+      placeholder: "1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: android
+    attributes:
+      label: Android version and device
+      placeholder: "Android 15, Pixel 9"
+    validations:
+      required: true
+
+  - type: input
+    id: source
+    attributes:
+      label: Where did you install it from?
+      placeholder: F-Droid / GitHub Releases / self-built
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Tap ...
+        3. See ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Optional. Redact phone numbers, names, and message contents.
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues before opening this one.
+          required: true
+        - label: This is not a security vulnerability.
+          required: true
+        - label: I removed personal data from any attached logs or screenshots.
+          required: true

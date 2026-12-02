@@ -1,0 +1,43 @@
+name: Feature request
+description: Suggest an improvement that keeps Pixel SMS offline and private
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Pixel SMS will not add internet access, accounts, cloud sync, ads,
+        analytics, or tracking. Feature requests that require a server or a
+        network permission cannot be accepted.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the user need, not only the proposed implementation.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Offline and privacy constraints
+      options:
+        - label: This feature works fully offline and does not need a network permission.
+          required: true
+        - label: This feature does not require an account, cloud service, ads, or telemetry.
+          required: true

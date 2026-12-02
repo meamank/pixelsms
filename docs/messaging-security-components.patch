@@ -1,0 +1,256 @@
+--- a/app/src/main/java/com/example/pixelsms/data/sms/IncomingSmsNotifier.kt
++++ b/app/src/main/java/com/example/pixelsms/data/sms/IncomingSmsNotifier.kt
+@@ -19,6 +19,10 @@
+ class IncomingSmsNotifier(context: Context) {
+     private val applicationContext = context.applicationContext
+     private val notificationManager = NotificationManagerCompat.from(applicationContext)
++
++    fun dismissMessage(messageUri: Uri) {
++        notificationManager.cancel(messageUri.toString(), NOTIFICATION_ID)
++    }
+ 
+     fun createChannel() {
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+@@ -80,12 +84,12 @@
+         receivedTimestampMillis: Long,
+         retryIntent: PendingIntent? = null
+     ): Notification {
+-        // Open the app for now. Thread navigation follows when real SMS reaches the UI.
++        // The activity validates this exact provider URI, resolves its thread, and only navigates.
+         val openAppIntent = Intent(applicationContext, MainActivity::class.java).apply {
+             action = Intent.ACTION_MAIN
+             addCategory(Intent.CATEGORY_LAUNCHER)
+             data = messageUri
+-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
++            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+         }
+         val contentIntent = PendingIntent.getActivity(
+             applicationContext,
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -6,6 +6,8 @@
+     <uses-permission android:name="android.permission.READ_SMS" />
+     <uses-permission android:name="android.permission.RECEIVE_MMS" />
+     <uses-permission android:name="android.permission.SEND_SMS" />
++    <!-- Optional: requested only when the user chooses to list available SIMs. -->
++    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+     <uses-feature
+         android:name="android.hardware.telephony"
+--- a/app/src/main/java/com/example/pixelsms/data/messages/TelephonyMessageRepository.kt
++++ b/app/src/main/java/com/example/pixelsms/data/messages/TelephonyMessageRepository.kt
+@@ -17,6 +17,7 @@
+ import kotlinx.coroutines.flow.callbackFlow
+ import kotlinx.coroutines.flow.conflate
+ import kotlinx.coroutines.flow.flowOn
++import kotlinx.coroutines.flow.flow
+ import kotlinx.coroutines.withContext
+ import java.io.IOException
+ import java.nio.charset.Charset
+@@ -103,6 +104,127 @@
+                     "thread_id = ? AND read = 0 AND $inbox AND _id IN (${chunk.joinToString(",") { "?" }})",
+                     (listOf(threadId.toString()) + chunk.map(Long::toString)).toTypedArray())
+             }
++        }
++    }
++
++    override fun searchMessages(query: String, limit: Int): Flow<List<StoredThread>> = flow {
++        val term = query.trim()
++        require(term.isNotEmpty() && limit in 1..100)
++        // Parameterized literal substring matching. SQL wildcard characters are ordinary text.
++        val like = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
++        data class Match(val date: Long, val preview: String?)
++        val matches = linkedMapOf<Long, Match>()
++        fun add(id: Long, date: Long, body: String?) {
++            if (id <= 0 || (matches[id]?.date ?: Long.MIN_VALUE) >= date) return
++            matches[id] = Match(date, body)
++            if (matches.size > limit) matches.remove(matches.minBy { it.value.date }.key)
++        }
++        fun result(): List<StoredThread> {
++            if (matches.isEmpty()) return emptyList()
++            val args = matches.keys.map(Long::toString).toTypedArray()
++            val rows = query(THREADS, THREAD_PROJECTION,
++                "message_count > 0 AND _id IN (${args.joinToString(",") { "?" }})", args).use {
++                buildList { while (it.moveToNext()) add(threadRow(it)) }
++            }
++            return mapThreads(rows).map { it.copy(snippet = matches[it.id]?.preview ?: it.snippet) }
++                .sortedWith(compareByDescending<StoredThread> { it.timestampMillis }.thenByDescending { it.id })
++        }
++        query(Telephony.Sms.CONTENT_URI, arrayOf("thread_id", "date", "body"),
++            "type IN (1,2,4,5,6) AND (body LIKE ? ESCAPE '\\' OR address LIKE ? ESCAPE '\\')",
++            arrayOf(like, like), "date DESC, _id DESC").use {
++            while (it.moveToNext()) {
++                kotlinx.coroutines.currentCoroutineContext().ensureActive()
++                add(it.getLong(0), it.getLong(1), it.stringOrNull(2))
++                if (matches.size >= limit) break // SMS rows already descend by time.
++            }
++        }
++        emit(result())
++        // Global part queries search MMS text without opening images or loading each history.
++        val pending = linkedMapOf<Long, String?>()
++        fun mmsBatch() {
++            if (pending.isEmpty()) return
++            val args = pending.keys.map(Long::toString).toTypedArray()
++            query(Telephony.Mms.CONTENT_URI, arrayOf("_id", "thread_id", "date"),
++                "msg_box IN (1,2,4) AND m_type IN (128,130,132) AND _id IN (${args.joinToString(",") { "?" }})", args).use {
++                while (it.moveToNext()) add(it.getLong(1), it.getLong(2) * 1000L, pending[it.getLong(0)])
++            }
++            pending.clear()
++        }
++        query(Uri.parse("content://mms/part"), arrayOf("mid", "text", "ct"),
++            "ct IN ('text/plain','text/html') AND text LIKE ? ESCAPE '\\'", arrayOf(like)).use {
++            while (it.moveToNext()) {
++                kotlinx.coroutines.currentCoroutineContext().ensureActive()
++                pending[it.getLong(0)] = it.stringOrNull(1)?.let { text ->
++                    if (it.getString(2) == "text/html") HtmlCompat.fromHtml(text, HtmlCompat.FROM_HTML_MODE_LEGACY).toString() else text
++                }
++                if (pending.size >= 100) mmsBatch()
++            }
++        }
++        mmsBatch()
++        query(Telephony.Mms.CONTENT_URI, arrayOf("thread_id", "date", "sub", "sub_cs"),
++            "msg_box IN (1,2,4) AND m_type IN (128,130,132) AND sub LIKE ? ESCAPE '\\'", arrayOf(like)).use {
++            while (it.moveToNext()) {
++                kotlinx.coroutines.currentCoroutineContext().ensureActive()
++                add(it.getLong(0), it.getLong(1) * 1000L, decodeHeader(it.stringOrNull(2), it.getInt(3)))
++            }
++        }
++        emit(result())
++        // Resolve recipient IDs in batches, rather than searching every thread's message history.
++        val rows = mutableListOf<ThreadRow>()
++        fun addressBatch() {
++            if (rows.isEmpty()) return
++            val addresses = mutableMapOf<Long, String>()
++            for (chunk in rows.flatMap { it.recipients }.distinct().chunked(200)) {
++                query(CANONICAL, arrayOf("_id", "address"),
++                    "_id IN (${chunk.joinToString(",") { "?" }})", chunk.map(Long::toString).toTypedArray()).use {
++                    while (it.moveToNext()) it.stringOrNull(1)?.let { address -> addresses[it.getLong(0)] = address }
++                }
++            }
++            rows.filter { row -> row.recipients.any { addresses[it]?.contains(term, true) == true } }.forEach {
++                add(it.id, it.date, decodeHeader(it.snippet, it.charset))
++            }
++            rows.clear()
++        }
++        query(THREADS, THREAD_PROJECTION, "message_count > 0", null).use {
++            while (it.moveToNext()) {
++                kotlinx.coroutines.currentCoroutineContext().ensureActive()
++                rows += threadRow(it)
++                if (rows.size >= 100) addressBatch()
++            }
++        }
++        addressBatch()
++        emit(result())
++    }.flowOn(Dispatchers.IO)
++
++    override suspend fun deleteThread(threadId: Long) = withContext(Dispatchers.IO) {
++        require(threadId > 0); requireAccess()
++        resolver.delete(android.content.ContentUris.withAppendedId(Telephony.Threads.CONTENT_URI, threadId), null, null)
++        Unit
++    }
++
++    override suspend fun deleteMessage(message: StoredMessage) = withContext(Dispatchers.IO) {
++        require(message.id > 0 && message.threadId > 0); requireAccess()
++        val base = if (message.transport == MessageTransport.SMS) Telephony.Sms.CONTENT_URI else Telephony.Mms.CONTENT_URI
++        resolver.delete(android.content.ContentUris.withAppendedId(base, message.id),
++            "thread_id = ?", arrayOf(message.threadId.toString()))
++        Unit
++    }
++
++    override suspend fun markUnread(threadId: Long) = withContext(Dispatchers.IO) {
++        require(threadId > 0)
++        for ((uri, inbox) in listOf(Telephony.Sms.CONTENT_URI to "type = 1",
++            Telephony.Mms.CONTENT_URI to "msg_box = 1 AND m_type IN (130,132)")) {
++            requireAccess()
++            resolver.update(uri, ContentValues().apply { put("read", 0); put("seen", 0) },
++                "thread_id = ? AND $inbox", arrayOf(threadId.toString()))
++        }
++        Unit
++    }
++
++    override suspend fun threadForMessage(uri: Uri): Long? = withContext(Dispatchers.IO) {
++        if (!isMessageUri(uri)) return@withContext null
++        query(uri, arrayOf("thread_id"), null, null).use {
++            if (it.moveToFirst()) it.getLong(0).takeIf { id -> id > 0 } else null
+         }
+     }
+ 
+@@ -233,6 +355,9 @@
+     private data class MmsRow(val id: Long, val threadId: Long, val date: Long, val read: Boolean,
+         val box: Int, val type: Int, val subject: String?, val responseStatus: Int)
+     companion object {
++        fun isMessageUri(uri: Uri): Boolean = uri.scheme == "content" && uri.authority in setOf("sms", "mms") &&
++            uri.query == null && uri.fragment == null && uri.pathSegments.size == 1 &&
++            uri.pathSegments.single().toLongOrNull()?.let { it > 0 } == true
+         private val COMBINED = Uri.parse("content://mms-sms")
+         private val THREADS = Uri.parse("content://mms-sms/conversations?simple=true")
+         private val CANONICAL = Uri.parse("content://mms-sms/canonical-addresses")
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/core/util/MessageClipboard.kt
+@@ -0,0 +1,16 @@
++package com.example.pixelsms.core.util
++
++import android.content.ClipData
++import android.content.ClipboardManager
++import android.content.Context
++import android.os.PersistableBundle
++
++object MessageClipboard {
++    fun copy(context: Context, label: String, text: String) {
++        val clip = ClipData.newPlainText(label, text)
++        clip.description.extras = PersistableBundle().apply {
++            putBoolean("android.content.extra.IS_SENSITIVE", true)
++        }
++        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
++    }
++}
+--- a/app/src/main/java/com/example/pixelsms/MainActivity.kt
++++ b/app/src/main/java/com/example/pixelsms/MainActivity.kt
+@@ -1,6 +1,11 @@
+ package com.example.pixelsms
+ 
+ import android.os.Bundle
++import android.content.Intent
++import android.net.Uri
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.setValue
++import androidx.compose.runtime.mutableStateOf
+ import androidx.activity.ComponentActivity
+ import androidx.activity.compose.setContent
+ import androidx.activity.enableEdgeToEdge
+@@ -20,6 +25,17 @@
+ import com.example.pixelsms.ui.messages.ConversationViewModel
+ 
+ class MainActivity : ComponentActivity() {
++    private var pendingMessage by mutableStateOf<Uri?>(null)
++    private fun messageUri(intent: Intent): Uri? = intent.data?.takeIf(TelephonyMessageRepository::isMessageUri)
++    override fun onNewIntent(intent: Intent) {
++        super.onNewIntent(intent)
++        setIntent(intent)
++        pendingMessage = messageUri(intent)
++    }
++    override fun onSaveInstanceState(outState: Bundle) {
++        pendingMessage?.let { outState.putString("pending-message", it.toString()) }
++        super.onSaveInstanceState(outState)
++    }
+     private lateinit var onboarding: SmsOnboardingController
+     private val repository by lazy { TelephonyMessageRepository(applicationContext) }
+     private val messageFactory by lazy {
+@@ -37,13 +53,16 @@
+ 
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
++        pendingMessage = if (savedInstanceState != null) savedInstanceState.getString("pending-message")?.let(Uri::parse)
++            ?.takeIf(TelephonyMessageRepository::isMessageUri) else messageUri(intent)
+         onboarding = SmsOnboardingController(this, ::resumeMessageWork)
+         onboarding.refresh()
+         enableEdgeToEdge()
+         setContent {
+             PixelSmsTheme {
+                 PixelSmsApp(onboarding = onboarding, messagesViewModel = messagesViewModel,
+-                    conversationViewModel = conversationViewModel)
++                    conversationViewModel = conversationViewModel, pendingMessage = pendingMessage,
++                    resolveMessageThread = repository::threadForMessage, onMessageHandled = { pendingMessage = null })
+             }
+         }
+     }

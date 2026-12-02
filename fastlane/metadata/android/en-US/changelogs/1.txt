@@ -1,0 +1,9 @@
+First public release.
+
+* SMS and MMS with group messaging, attachments, and dual SIM.
+* Conversation categories, search, unread filtering, archive, blocking, and mute.
+* Drafts, scheduled sending, OTP copy, and reminders.
+* Offline Finance dashboard built from bank SMS.
+* Confirmation before opening links, email addresses, and phone numbers.
+* No internet permission, accounts, analytics, ads, or cloud sync.
+* Copying an OTP from a notification no longer opens the app.

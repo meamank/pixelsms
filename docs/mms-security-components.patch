@@ -1,0 +1,948 @@
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/data/mms/MmsCodec.kt
+@@ -0,0 +1,63 @@
++package com.example.pixelsms.data.mms
++
++import android.content.Context
++import android.net.Uri
++import com.example.pixelsms.mmslib.pdu.*
++import java.io.IOException
++
++internal object MmsCodec {
++    const val MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024
++
++    fun decode(data: ByteArray, receivedAt: Long): GenericPdu {
++        if (data.isEmpty() || data.size > MAX_DOWNLOAD_BYTES) throw IOException("Invalid MMS size")
++        return try {
++            PduParser(data, true, receivedAt / 1000).parse()
++                ?: throw IOException("Invalid MMS PDU")
++        } catch (exception: RuntimeException) {
++            throw IOException("Malformed MMS PDU", exception)
++        } catch (exception: AssertionError) {
++            // The AOSP codec uses assertions for malformed/truncated input in debug builds.
++            throw IOException("Malformed MMS PDU", exception)
++        }
++    }
++
++    fun notice(push: MmsPush, pdu: NotificationInd): MmsNotice {
++        val location = wireString(pdu.contentLocation) ?: throw IOException("Missing MMS location")
++        val uri = Uri.parse(location)
++        if (uri.scheme !in listOf("http", "https") || uri.host.isNullOrEmpty() ||
++            uri.userInfo != null || uri.fragment != null || location.any { it.code <= 32 } ||
++            location.length > 8192
++        ) throw IOException("Invalid MMS location")
++        val transaction = pdu.transactionId ?: throw IOException("Missing MMS transaction")
++        if (transaction.isEmpty() || transaction.size > 1024) throw IOException("Invalid MMS transaction")
++        if (pdu.messageSize < 0 || pdu.expiry < 0) throw IOException("Invalid MMS metadata")
++        return MmsNotice(
++            location, transaction, pdu.mmsVersion, address(pdu.from), pdu.subject,
++            pdu.expiry, pdu.messageSize, push.subscriptionId, push.receivedTimestampMillis
++        )
++    }
++
++    fun acknowledgement(context: Context, notice: MmsNotice): ByteArray =
++        PduComposer(context, NotifyRespInd(
++            notice.version, notice.transactionId, PduHeaders.STATUS_RETRIEVED
++        ).apply { reportAllowed = PduHeaders.VALUE_NO }).make()
++            ?: throw IOException("Unable to compose MMS acknowledgement")
++
++    fun address(value: EncodedStringValue?): String? = value?.string
++        ?.substringBefore("/TYPE=")?.trim()?.takeIf { it.isNotEmpty() && it != "insert-address-token" }
++
++    // Provider byte-valued headers use ISO-8859-1, not the device's default character set.
++    fun wireString(value: ByteArray?): String? = value?.toString(Charsets.ISO_8859_1)
++}
++
++internal data class MmsNotice(
++    val location: String,
++    val transactionId: ByteArray,
++    val version: Int,
++    val sender: String?,
++    val subject: EncodedStringValue?,
++    val expiresAtSeconds: Long,
++    val messageSize: Long,
++    val subscriptionId: Int,
++    val receivedAt: Long
++)
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/data/mms/MmsReceiveState.kt
+@@ -0,0 +1,77 @@
++package com.example.pixelsms.data.mms
++
++import android.content.Context
++import android.util.AtomicFile
++import org.json.JSONObject
++import java.io.File
++import java.io.IOException
++
++internal enum class MmsPhase { NEW, DOWNLOADING, STORED, ACKNOWLEDGING, DONE, FAILED }
++
++/** Transfer receipts only. Message content stays in the spool until committed, then in Telephony. */
++internal data class MmsReceiveState(
++    val phase: MmsPhase = MmsPhase.NEW,
++    val token: String? = null,
++    val startedAt: Long = 0,
++    val result: Int? = null,
++    val downloads: Int = 0,
++    val acknowledgements: Int = 0,
++    val messageUri: String? = null,
++    val error: String? = null
++)
++
++internal class MmsReceiveStateStore(context: Context) {
++    private val directory = File(context.noBackupFilesDir, "mms_receipts")
++
++    fun read(id: String): MmsReceiveState = synchronized(lock) {
++        val file = file(id)
++        if (!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists()) {
++            return@synchronized MmsReceiveState()
++        }
++        val json = JSONObject(file.readFully().toString(Charsets.UTF_8))
++        MmsReceiveState(
++            phase = MmsPhase.valueOf(json.getString("phase")),
++            token = json.optionalString("token"), startedAt = json.optLong("startedAt"),
++            result = if (json.has("result")) json.getInt("result") else null,
++            downloads = json.optInt("downloads"), acknowledgements = json.optInt("acks"),
++            messageUri = json.optionalString("messageUri"), error = json.optionalString("error")
++        )
++    }
++
++    fun write(id: String, state: MmsReceiveState) = synchronized(lock) {
++        if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Cannot create MMS receipts")
++        val json = JSONObject().apply {
++            put("phase", state.phase.name); put("token", state.token)
++            put("startedAt", state.startedAt); put("result", state.result)
++            put("downloads", state.downloads); put("acks", state.acknowledgements)
++            put("messageUri", state.messageUri); put("error", state.error)
++        }
++        val file = file(id)
++        val output = file.startWrite()
++        try {
++            output.write(json.toString().toByteArray(Charsets.UTF_8))
++            file.finishWrite(output)
++        } catch (exception: Exception) { file.failWrite(output); throw exception }
++    }
++
++    fun recordResult(id: String, token: String, result: Int): Boolean = synchronized(lock) {
++        val state = read(id)
++        if (state.token != token || state.result != null ||
++            state.phase !in listOf(MmsPhase.DOWNLOADING, MmsPhase.ACKNOWLEDGING)
++        ) return@synchronized false
++        write(id, state.copy(result = result))
++        true
++    }
++
++    fun remove(id: String) = synchronized(lock) { file(id).delete() }
++
++    private fun file(id: String): AtomicFile {
++        require(id.matches(Regex("[0-9a-f]{64}")))
++        return AtomicFile(File(directory, "$id.json"))
++    }
++
++    private fun JSONObject.optionalString(key: String) =
++        if (has(key) && !isNull(key)) getString(key) else null
++
++    companion object { private val lock = Any() }
++}
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/data/mms/IncomingMmsStore.kt
+@@ -0,0 +1,211 @@
++package com.example.pixelsms.data.mms
++
++import android.annotation.SuppressLint
++import android.content.ContentResolver
++import android.content.ContentUris
++import android.content.ContentValues
++import android.content.Context
++import android.net.Uri
++import android.provider.Telephony
++import android.telephony.TelephonyManager
++import com.example.pixelsms.mmslib.pdu.*
++import java.io.IOException
++import java.nio.charset.Charset
++
++internal interface MmsInboxStore {
++    fun ensureNotification(notice: MmsNotice): Uri
++    fun isRetrieved(uri: Uri): Boolean
++    fun saveRetrieved(uri: Uri, notice: MmsNotice, message: RetrieveConf)
++    fun markDownloadFailed(uri: Uri)
++    fun saveReport(pdu: GenericPdu, subscriptionId: Int)
++}
++
++/** A row remains M-Notification.ind until every attachment and address has been written.
++ * Reprocessing an interrupted write replaces its partial parts in the same row.
++ */
++internal class IncomingMmsStore(
++    private val resolver: ContentResolver,
++    private val threadId: (Set<String>) -> Long,
++    private val ownNumber: (Int) -> String? = { null }
++) : MmsInboxStore {
++    constructor(context: Context) : this(
++        context.contentResolver,
++        { Telephony.Threads.getOrCreateThreadId(context, it) },
++        { subscriptionId -> ownNumber(context, subscriptionId) }
++    )
++
++    override fun ensureNotification(notice: MmsNotice): Uri {
++        query(Telephony.Mms.CONTENT_URI, arrayOf("_id"), "ct_l = ? AND sub_id = ?",
++            arrayOf(notice.location, notice.subscriptionId.toString()), "_id ASC").use { cursor ->
++            if (cursor.moveToFirst()) {
++                val uri = ContentUris.withAppendedId(Telephony.Mms.CONTENT_URI, cursor.getLong(0))
++                if (!isRetrieved(uri) && readAddresses(uri).isEmpty()) {
++                    replaceAddresses(uri, listOfNotNull(notice.sender?.let { PduHeaders.FROM to it }))
++                }
++                return uri
++            }
++        }
++        val values = ContentValues().apply {
++            put("m_type", PduHeaders.MESSAGE_TYPE_NOTIFICATION_IND)
++            put("ct_l", notice.location); put("tr_id", MmsCodec.wireString(notice.transactionId))
++            put("v", notice.version); put("exp", notice.expiresAtSeconds)
++            put("m_size", notice.messageSize); put("sub_id", notice.subscriptionId)
++            put("date", notice.receivedAt / 1000); put("read", 0); put("seen", 0)
++            put("st", PduHeaders.STATUS_DEFERRED)
++            putSubject(this, notice.subject)
++            notice.sender?.let { put("thread_id", threadId(setOf(it))) }
++        }
++        val uri = resolver.insert(Telephony.Mms.Inbox.CONTENT_URI, values)
++            ?: throw IOException("Unable to store MMS notification")
++        replaceAddresses(uri, listOfNotNull(notice.sender?.let { PduHeaders.FROM to it }))
++        return uri
++    }
++
++    override fun isRetrieved(uri: Uri): Boolean =
++        query(uri, arrayOf("m_type"), null, null).use {
++            if (!it.moveToFirst()) throw IOException("MMS was removed")
++            it.getInt(0) == PduHeaders.MESSAGE_TYPE_RETRIEVE_CONF
++        }
++
++    override fun saveRetrieved(uri: Uri, notice: MmsNotice, message: RetrieveConf) {
++        if (isRetrieved(uri)) return
++        val body = message.body ?: throw IOException("Missing MMS body")
++        require(body.partsNum in 0..128)
++        val sender = MmsCodec.address(message.from) ?: notice.sender
++        val addresses = buildList {
++            sender?.let { add(PduHeaders.FROM to it) }
++            message.to.orEmpty().forEach { value -> MmsCodec.address(value)?.let { add(PduHeaders.TO to it) } }
++            message.cc.orEmpty().forEach { value -> MmsCodec.address(value)?.let { add(PduHeaders.CC to it) } }
++        }.distinct()
++        val self = ownNumber(notice.subscriptionId)
++        val recipients = addresses.map { it.second }.filterNot { sameNumber(it, self) }.toSet()
++            .ifEmpty { setOfNotNull(sender) }
++        if (recipients.isEmpty()) throw IOException("Missing MMS participants")
++        val id = ContentUris.parseId(uri)
++        val partUri = Uri.parse("content://mms/$id/part")
++        resolver.delete(partUri, null, null)
++        for (index in 0 until body.partsNum) {
++            val part = body.getPart(index)
++            val type = MmsCodec.wireString(part.contentType)?.lowercase()
++                ?: throw IOException("Missing MMS part type")
++            val bytes = part.data ?: byteArrayOf()
++            if (bytes.size > MmsCodec.MAX_DOWNLOAD_BYTES) throw IOException("Oversized MMS part")
++            val text = type in setOf("text/plain", "text/html", "application/smil")
++            val values = ContentValues().apply {
++                put("ct", if (type == "image/jpg") "image/jpeg" else type)
++                put("chset", part.charset); put("seq", if (type == "application/smil") -1 else index)
++                put("cid", MmsCodec.wireString(part.contentId))
++                put("cl", MmsCodec.wireString(part.contentLocation))
++                put("fn", MmsCodec.wireString(part.filename)); put("name", MmsCodec.wireString(part.name))
++                put("cd", MmsCodec.wireString(part.contentDisposition))
++                if (text) put("text", decodeText(bytes, part.charset))
++            }
++            val savedPart = resolver.insert(partUri, values) ?: throw IOException("Unable to store MMS part")
++            if (!text) {
++                (resolver.openOutputStream(savedPart, "w") ?: throw IOException("Cannot write MMS part"))
++                    .use { it.write(bytes) }
++            }
++        }
++        replaceAddresses(uri, addresses)
++        val values = ContentValues().apply {
++            put("m_type", PduHeaders.MESSAGE_TYPE_RETRIEVE_CONF)
++            put("ct_t", MmsCodec.wireString(message.contentType))
++            put("m_id", MmsCodec.wireString(message.messageId))
++            put("date_sent", message.date.coerceAtLeast(0)); put("thread_id", threadId(recipients))
++            put("retr_st", PduHeaders.RETRIEVE_STATUS_OK); put("st", PduHeaders.STATUS_RETRIEVED)
++            put("d_rpt", message.deliveryReport); put("rr", message.readReport)
++            put("text_only", if ((0 until body.partsNum).all {
++                MmsCodec.wireString(body.getPart(it).contentType) in setOf("text/plain", "application/smil")
++            }) 1 else 0)
++            putSubject(this, message.subject ?: notice.subject)
++        }
++        if (resolver.update(uri, values, "m_type = ?", arrayOf(PduHeaders.MESSAGE_TYPE_NOTIFICATION_IND.toString())) != 1) {
++            throw IOException("Unable to commit downloaded MMS")
++        }
++    }
++
++    override fun markDownloadFailed(uri: Uri) {
++        resolver.update(uri, ContentValues().apply { put("st", PduHeaders.STATUS_UNRECOGNIZED) },
++            "m_type = ?", arrayOf(PduHeaders.MESSAGE_TYPE_NOTIFICATION_IND.toString()))
++    }
++
++    override fun saveReport(pdu: GenericPdu, subscriptionId: Int) {
++        val messageId: ByteArray
++        val date: Long
++        val status: Int
++        val addresses: List<Pair<Int, String>>
++        when (pdu) {
++            is DeliveryInd -> {
++                messageId = pdu.messageId; date = pdu.date; status = pdu.status
++                addresses = pdu.to.orEmpty().mapNotNull { MmsCodec.address(it)?.let { address -> PduHeaders.TO to address } }
++            }
++            is ReadOrigInd -> {
++                messageId = pdu.messageId; date = pdu.date; status = pdu.readStatus
++                addresses = listOfNotNull(MmsCodec.address(pdu.from)?.let { PduHeaders.FROM to it }) +
++                    pdu.to.orEmpty().mapNotNull { MmsCodec.address(it)?.let { address -> PduHeaders.TO to address } }
++            }
++            else -> throw IOException("Unsupported MMS report")
++        }
++        val wireId = MmsCodec.wireString(messageId) ?: throw IOException("Missing report message ID")
++        var associatedThread: Long? = null
++        query(Telephony.Mms.CONTENT_URI, arrayOf("thread_id"), "m_id = ? AND sub_id = ? AND m_type = ?",
++            arrayOf(wireId, subscriptionId.toString(), PduHeaders.MESSAGE_TYPE_SEND_REQ.toString())).use {
++            if (it.moveToFirst()) associatedThread = it.getLong(0)
++        }
++        val statusColumn = if (pdu is DeliveryInd) "st" else "read_status"
++        query(Telephony.Mms.CONTENT_URI, arrayOf("_id"),
++            "m_id = ? AND m_type = ? AND sub_id = ? AND date = ? AND $statusColumn = ?",
++            arrayOf(wireId, pdu.messageType.toString(), subscriptionId.toString(), date.toString(), status.toString())).use {
++            while (it.moveToNext()) {
++                val candidate = ContentUris.withAppendedId(Telephony.Mms.CONTENT_URI, it.getLong(0))
++                if (readAddresses(candidate).toSet() == addresses.toSet()) return
++            }
++        }
++        val uri = resolver.insert(Telephony.Mms.Inbox.CONTENT_URI, ContentValues().apply {
++            put("m_id", wireId); put("m_type", pdu.messageType); put("date", date)
++            put("sub_id", subscriptionId); put(statusColumn, status)
++            put("read", 1); put("seen", 1)
++            associatedThread?.let { put("thread_id", it) }
++        }) ?: throw IOException("Unable to store MMS report")
++        replaceAddresses(uri, addresses)
++    }
++
++    private fun replaceAddresses(uri: Uri, addresses: List<Pair<Int, String>>) {
++        val addressUri = Uri.parse("content://mms/${ContentUris.parseId(uri)}/addr")
++        resolver.delete(addressUri, null, null)
++        for ((type, address) in addresses) {
++            if (resolver.insert(addressUri, ContentValues().apply {
++                put("address", address); put("type", type); put("charset", CharacterSets.UTF_8)
++            }) == null) throw IOException("Unable to store MMS address")
++        }
++    }
++
++    private fun readAddresses(uri: Uri): List<Pair<Int, String>> =
++        query(Uri.parse("content://mms/${ContentUris.parseId(uri)}/addr"), arrayOf("type", "address"), null, null).use {
++            buildList { while (it.moveToNext()) add(it.getInt(0) to it.getString(1)) }
++        }
++
++    private fun query(uri: Uri, projection: Array<String>, selection: String?, args: Array<String>?, order: String? = null) =
++        resolver.query(uri, projection, selection, args, order) ?: throw IOException("MMS query failed")
++
++    private fun putSubject(values: ContentValues, subject: EncodedStringValue?) {
++        values.put("sub", MmsCodec.wireString(subject?.textString))
++        if (subject != null) values.put("sub_cs", subject.characterSet)
++    }
++
++    private fun decodeText(bytes: ByteArray, charset: Int): String =
++        bytes.toString(runCatching { Charset.forName(CharacterSets.getMimeName(charset)) }.getOrDefault(Charsets.UTF_8))
++
++    private fun sameNumber(left: String, right: String?): Boolean = right != null &&
++        android.telephony.PhoneNumberUtils.compare(left, right)
++
++    companion object {
++        @SuppressLint("MissingPermission")
++        @Suppress("DEPRECATION")
++        private fun ownNumber(context: Context, subscriptionId: Int): String? = try {
++            // READ_SMS, held by the default app, is an accepted permission for this legacy API.
++            context.getSystemService(TelephonyManager::class.java)
++                .createForSubscriptionId(subscriptionId).line1Number?.takeIf { it.isNotBlank() }
++        } catch (_: SecurityException) { null }
++    }
++}
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/data/mms/MmsTransport.kt
+@@ -0,0 +1,107 @@
++package com.example.pixelsms.data.mms
++
++import android.Manifest
++import android.app.PendingIntent
++import android.content.Context
++import android.content.Intent
++import android.content.pm.PackageManager
++import android.net.Uri
++import android.os.Build
++import android.provider.Telephony
++import android.telephony.SmsManager
++import androidx.core.content.ContextCompat
++import java.io.IOException
++
++internal interface MmsTransport {
++    fun download(id: String, token: String, notice: MmsNotice)
++    fun acknowledge(id: String, token: String, notice: MmsNotice)
++    fun readDownload(token: String): ByteArray
++    fun release(token: String)
++}
++
++internal class AndroidMmsTransport(private val context: Context) : MmsTransport {
++    override fun download(id: String, token: String, notice: MmsNotice) {
++        requireAccess()
++        val manager = manager(notice.subscriptionId)
++        val uri = prepare(token, byteArrayOf())
++        val location = if (manager.carrierConfigValues.getBoolean(SmsManager.MMS_CONFIG_APPEND_TRANSACTION_ID) &&
++            notice.location.endsWith("=")
++        ) notice.location + Uri.encode(MmsCodec.wireString(notice.transactionId)) else notice.location
++        manager.downloadMultimediaMessage(context, location, uri, null, callback(id, token))
++    }
++
++    override fun acknowledge(id: String, token: String, notice: MmsNotice) {
++        requireAccess()
++        val manager = manager(notice.subscriptionId)
++        val uri = prepare(token, MmsCodec.acknowledgement(context, notice))
++        val location = if (manager.carrierConfigValues.getBoolean(SmsManager.MMS_CONFIG_NOTIFY_WAP_MMSC_ENABLED)) {
++            notice.location
++        } else null
++        manager.sendMultimediaMessage(context, uri, location, null, callback(id, token))
++    }
++
++    override fun readDownload(token: String): ByteArray {
++        val file = MmsTransferProvider.transferFile(context, token)
++        if (file.length() !in 1..MmsCodec.MAX_DOWNLOAD_BYTES.toLong()) throw IOException("Invalid downloaded MMS size")
++        return file.inputStream().use { input ->
++            val bytes = input.readNBytesCompat(MmsCodec.MAX_DOWNLOAD_BYTES + 1)
++            if (bytes.size > MmsCodec.MAX_DOWNLOAD_BYTES) throw IOException("Oversized downloaded MMS")
++            bytes
++        }
++    }
++
++    override fun release(token: String) {
++        context.revokeUriPermission(MmsTransferProvider.uri(context, token),
++            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
++        PendingIntent.getBroadcast(context, 0, Intent(context, MmsTransferResultReceiver::class.java).apply {
++            action = MmsTransferResultReceiver.ACTION_RESULT
++            data = Uri.Builder().scheme("pixelsms-mms").authority("result").appendPath(token).build()
++        }, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)?.cancel()
++        MmsTransferProvider.transferFile(context, token).delete()
++    }
++
++    private fun prepare(token: String, bytes: ByteArray): Uri {
++        val file = MmsTransferProvider.transferFile(context, token)
++        if (!file.parentFile!!.isDirectory && !file.parentFile!!.mkdirs()) throw IOException("Cannot create MMS transfer")
++        file.outputStream().use { it.write(bytes); it.fd.sync() }
++        return MmsTransferProvider.uri(context, token)
++    }
++
++    private fun callback(id: String, token: String): PendingIntent = PendingIntent.getBroadcast(
++        context, 0, Intent(context, MmsTransferResultReceiver::class.java).apply {
++            action = MmsTransferResultReceiver.ACTION_RESULT
++            data = Uri.Builder().scheme("pixelsms-mms").authority("result").appendPath(token).build()
++            putExtra("id", id)
++        }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
++    )
++
++    @Suppress("DEPRECATION")
++    private fun manager(subscriptionId: Int): SmsManager {
++        require(subscriptionId in 0 until Int.MAX_VALUE)
++        return if (Build.VERSION.SDK_INT >= 31) context.getSystemService(SmsManager::class.java)
++            .createForSubscriptionId(subscriptionId) else SmsManager.getSmsManagerForSubscriptionId(subscriptionId)
++    }
++
++    private fun requireAccess() {
++        if (!MmsAccess.canReceive(context)) throw SecurityException("MMS access unavailable")
++    }
++}
++
++internal object MmsAccess {
++    fun canReceive(context: Context): Boolean =
++        Telephony.Sms.getDefaultSmsPackage(context) == context.packageName &&
++            listOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_MMS, Manifest.permission.SEND_SMS)
++                .all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
++}
++
++private fun java.io.InputStream.readNBytesCompat(maximum: Int): ByteArray {
++    val output = java.io.ByteArrayOutputStream()
++    val buffer = ByteArray(8192)
++    while (output.size() < maximum) {
++        val count = read(buffer, 0, minOf(buffer.size, maximum - output.size()))
++        if (count < 0) break
++        if (count == 0) throw IOException("MMS stream made no progress")
++        output.write(buffer, 0, count)
++    }
++    return output.toByteArray()
++}
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/data/mms/MmsWork.kt
+@@ -0,0 +1,119 @@
++package com.example.pixelsms.data.mms
++
++import android.content.Context
++import android.net.Uri
++import android.util.Log
++import androidx.work.*
++import com.example.pixelsms.R
++import com.example.pixelsms.data.sms.IncomingSmsNotifier
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.withContext
++import java.util.concurrent.TimeUnit
++
++/** Durable jobs are established before accepting a carrier envelope. */
++internal object MmsWork {
++    fun scheduleRecovery(context: Context): Operation =
++        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
++            "mms-recovery", ExistingPeriodicWorkPolicy.KEEP,
++            PeriodicWorkRequestBuilder<MmsRecoveryWorker>(15, TimeUnit.MINUTES).build()
++        )
++
++    fun enqueue(context: Context, interruptBackoff: Boolean = true) {
++        WorkManager.getInstance(context).enqueueUniqueWork(
++            "mms-drain", if (interruptBackoff) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
++            OneTimeWorkRequestBuilder<MmsReceiveWorker>()
++                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS).build()
++        )
++    }
++
++    fun resume(context: Context) {
++        scheduleRecovery(context)
++        if (MmsAccess.canReceive(context)) enqueue(context)
++    }
++
++    /** Called only after an explicit user retry; never reuses a stale transfer callback. */
++    fun retryFailed(context: Context, id: String) {
++        check(MmsAccess.canReceive(context))
++        val states = MmsReceiveStateStore(context)
++        val old = states.read(id)
++        require(old.phase == MmsPhase.FAILED)
++        states.write(id, MmsReceiveState(messageUri = old.messageUri))
++        enqueue(context)
++    }
++}
++
++class MmsRecoveryWorker(context: Context, parameters: WorkerParameters) : Worker(context, parameters) {
++    override fun doWork(): Result {
++        if (MmsAccess.canReceive(applicationContext)) MmsWork.enqueue(applicationContext, interruptBackoff = false)
++        return Result.success()
++    }
++}
++
++class MmsReceiveWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
++    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
++        processingLock.withLock {
++            if (!MmsAccess.canReceive(applicationContext)) return@withLock Result.success()
++            val pushes = MmsPushStore(applicationContext)
++            val states = MmsReceiveStateStore(applicationContext)
++            val processor = MmsReceiveProcessor(
++                pushes, states, IncomingMmsStore(applicationContext), AndroidMmsTransport(applicationContext),
++                { MmsAccess.canReceive(applicationContext) }, ::notify
++            )
++            var pending = false
++            for (id in pushes.pendingIds()) {
++                ensureActive()
++                try {
++                    // Advance local steps immediately; yield as soon as a carrier callback is needed.
++                    var more = true
++                    var steps = 0
++                    while (more && steps++ < 8) {
++                        ensureActive()
++                        val before = states.read(id)
++                        more = processor.process(id)
++                        if (!more || states.read(id) == before) break
++                    }
++                    pending = more || pending
++                } catch (exception: kotlinx.coroutines.CancellationException) {
++                    throw exception
++                } catch (exception: Exception) {
++                    // A broken envelope must not prevent other queued messages being processed.
++                    Log.e("MmsReceiveWorker", "MMS processing failed (${exception.javaClass.simpleName})")
++                    pending = true
++                }
++            }
++            if (pending) Result.retry() else Result.success()
++        }
++    }
++
++    private fun notify(id: String, uri: Uri?, notice: MmsNotice?, received: Boolean) {
++        try {
++            val state = MmsReceiveStateStore(applicationContext).read(id)
++            val failed = state.phase == MmsPhase.FAILED
++            val retryAllowed = failed && state.error == "download-failed"
++            IncomingSmsNotifier(applicationContext).showIncomingMessage(
++                uri ?: Uri.parse("content://${applicationContext.packageName}/mms-pending/$id"),
++                notice?.sender ?: applicationContext.getString(R.string.mms_unknown_sender),
++                applicationContext.getString(when {
++                    received -> R.string.mms_received
++                    failed -> when (state.error) {
++                        "expired" -> R.string.mms_expired
++                        "too-large" -> R.string.mms_too_large
++                        "missing-sim" -> R.string.mms_missing_sim
++                        "invalid-pdu", "unsupported-pdu", "invalid-notification" -> R.string.mms_unsupported
++                        else -> R.string.mms_failed
++                    }
++                    else -> R.string.mms_pending
++                }),
++                notice?.receivedAt ?: System.currentTimeMillis(),
++                if (retryAllowed) MmsRetryReceiver.pendingIntent(applicationContext, id) else null
++            )
++        } catch (exception: Exception) {
++            Log.w("MmsReceiveWorker", "MMS notification failed (${exception.javaClass.simpleName})")
++        }
++    }
++
++    private companion object { val processingLock = Mutex() }
++}
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/data/mms/MmsTransferProvider.kt
+@@ -0,0 +1,65 @@
++package com.example.pixelsms.data.mms
++
++import android.content.ContentProvider
++import android.content.ContentValues
++import android.content.Context
++import android.database.Cursor
++import android.database.MatrixCursor
++import android.net.Uri
++import android.os.ParcelFileDescriptor
++import android.provider.OpenableColumns
++import java.io.File
++import java.io.FileNotFoundException
++import java.util.UUID
++
++/** Exposes only random, per-transfer PDU files through explicit temporary URI grants. */
++class MmsTransferProvider : ContentProvider() {
++    override fun onCreate() = true
++    override fun getType(uri: Uri): String { resolve(uri); return MmsPush.MIME_TYPE }
++    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
++        val file = resolve(uri)
++        val flags = when (mode) {
++            "r" -> ParcelFileDescriptor.MODE_READ_ONLY
++            "w", "wt" -> ParcelFileDescriptor.MODE_WRITE_ONLY or
++                ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE
++            else -> throw FileNotFoundException("Unsupported MMS transfer mode")
++        }
++        return ParcelFileDescriptor.open(file, flags)
++    }
++
++    override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
++        selectionArgs: Array<out String>?, sortOrder: String?): Cursor {
++        val file = resolve(uri)
++        val columns = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
++        require(columns.all { it == OpenableColumns.DISPLAY_NAME || it == OpenableColumns.SIZE })
++        return MatrixCursor(columns).apply {
++            addRow(columns.map { if (it == OpenableColumns.SIZE) file.length() else "message.pdu" })
++        }
++    }
++
++    override fun insert(uri: Uri, values: ContentValues?): Uri = throw UnsupportedOperationException()
++    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int =
++        throw UnsupportedOperationException()
++    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int =
++        throw UnsupportedOperationException()
++
++    private fun resolve(uri: Uri): File {
++        val context = requireNotNull(context)
++        if (uri.scheme != "content" || uri.authority != authority(context) || uri.query != null ||
++            uri.fragment != null || uri.pathSegments.size != 2 || uri.pathSegments[0] != "transfer"
++        ) throw FileNotFoundException("Invalid MMS transfer URI")
++        return transferFile(context, uri.pathSegments[1]).also {
++            if (!it.isFile) throw FileNotFoundException("Unknown MMS transfer")
++        }
++    }
++
++    internal companion object {
++        fun authority(context: Context) = "${context.packageName}.mms-transfer"
++        fun transferFile(context: Context, token: String): File {
++            require(runCatching { UUID.fromString(token).toString() == token }.getOrDefault(false))
++            return File(File(context.noBackupFilesDir, "mms_transfers"), "$token.pdu")
++        }
++        fun uri(context: Context, token: String): Uri = Uri.Builder().scheme("content")
++            .authority(authority(context)).appendPath("transfer").appendPath(token).build()
++    }
++}
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/data/mms/MmsTransferResultReceiver.kt
+@@ -0,0 +1,42 @@
++package com.example.pixelsms.data.mms
++
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import android.util.Log
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.launch
++import java.util.UUID
++
++/** Only explicit, immutable transfer PendingIntents can reach this non-exported receiver. */
++class MmsTransferResultReceiver : BroadcastReceiver() {
++    override fun onReceive(context: Context, intent: Intent) {
++        if (intent.action != ACTION_RESULT) return
++        val uri = intent.data ?: return
++        if (uri.scheme != "pixelsms-mms" || uri.authority != "result" || uri.pathSegments.size != 1) return
++        val token = uri.pathSegments.single()
++        if (!runCatching { UUID.fromString(token).toString() == token }.getOrDefault(false)) return
++        val id = runCatching { intent.getStringExtra("id") }.getOrNull() ?: return
++        if (!id.matches(Regex("[0-9a-f]{64}"))) return
++        val result = resultCode
++        val pending = goAsync()
++        val applicationContext = context.applicationContext
++        scope.launch {
++            try {
++                // Retain receipts even if the user changed default apps during the transfer.
++                if (MmsReceiveStateStore(applicationContext).recordResult(id, token, result)) {
++                    MmsWork.enqueue(applicationContext)
++                }
++            } catch (exception: Exception) {
++                Log.e("MmsTransferResult", "MMS receipt failed (${exception.javaClass.simpleName})")
++            } finally { pending.finish() }
++        }
++    }
++
++    internal companion object {
++        const val ACTION_RESULT = "com.example.pixelsms.MMS_TRANSFER_RESULT"
++        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++    }
++}
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/data/mms/MmsRetryReceiver.kt
+@@ -0,0 +1,46 @@
++package com.example.pixelsms.data.mms
++
++import android.app.PendingIntent
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import android.net.Uri
++import android.util.Log
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.launch
++
++/** A user-tapped notification action retries only an already-stored failed envelope. */
++class MmsRetryReceiver : BroadcastReceiver() {
++    override fun onReceive(context: Context, intent: Intent) {
++        if (intent.action != ACTION_RETRY) return
++        val uri = intent.data ?: return
++        if (uri.scheme != "pixelsms-mms" || uri.authority != "retry" || uri.pathSegments.size != 1) return
++        val id = uri.pathSegments.single()
++        if (!id.matches(Regex("[0-9a-f]{64}"))) return
++        val pending = goAsync()
++        val applicationContext = context.applicationContext
++        scope.launch {
++            try {
++                if (MmsAccess.canReceive(applicationContext) &&
++                    MmsPushStore(applicationContext).read(id) != null &&
++                    MmsReceiveStateStore(applicationContext).read(id).phase == MmsPhase.FAILED
++                ) MmsWork.retryFailed(applicationContext, id)
++            } catch (exception: Exception) {
++                Log.e("MmsRetryReceiver", "MMS retry failed (${exception.javaClass.simpleName})")
++            } finally { pending.finish() }
++        }
++    }
++
++    internal companion object {
++        private const val ACTION_RETRY = "com.example.pixelsms.MMS_RETRY"
++        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++        fun pendingIntent(context: Context, id: String): PendingIntent = PendingIntent.getBroadcast(
++            context, 0, Intent(context, MmsRetryReceiver::class.java).apply {
++                action = ACTION_RETRY
++                data = Uri.Builder().scheme("pixelsms-mms").authority("retry").appendPath(id).build()
++            }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
++        )
++    }
++}
+--- /dev/null
++++ b/app/src/main/java/com/example/pixelsms/data/mms/MmsReceiveProcessor.kt
+@@ -0,0 +1,139 @@
++package com.example.pixelsms.data.mms
++
++import android.app.Activity
++import android.net.Uri
++import com.example.pixelsms.mmslib.pdu.*
++import java.io.IOException
++import java.util.UUID
++
++/** One small, restartable state-machine step. No worker waits for a carrier callback. */
++internal class MmsReceiveProcessor(
++    private val pushes: MmsPushStore,
++    private val states: MmsReceiveStateStore,
++    private val inbox: MmsInboxStore,
++    private val transport: MmsTransport,
++    private val canReceive: () -> Boolean,
++    private val notify: (String, Uri?, MmsNotice?, Boolean) -> Unit,
++    private val now: () -> Long = System::currentTimeMillis
++) {
++    /** True requests a retry while awaiting a transfer or another recoverable step. */
++    fun process(id: String): Boolean {
++        if (!canReceive()) return true
++        val push = pushes.read(id) ?: return false
++        var state = states.read(id)
++        if (state.phase == MmsPhase.FAILED) return false
++        if (state.phase == MmsPhase.DONE) { finish(id, state); return false }
++        val pdu = try { MmsCodec.decode(push.data, push.receivedTimestampMillis) }
++            catch (_: IOException) { return fail(id, state, null, "invalid-pdu") }
++        if (pdu is DeliveryInd || pdu is ReadOrigInd) {
++            inbox.saveReport(pdu, push.subscriptionId)
++            states.write(id, state.copy(phase = MmsPhase.DONE))
++            finish(id, state)
++            return false
++        }
++        if (pdu !is NotificationInd) return fail(id, state, null, "unsupported-pdu")
++        val notice = try { MmsCodec.notice(push, pdu) }
++            catch (_: IOException) { return fail(id, state, null, "invalid-notification") }
++        val uri = state.messageUri?.let(Uri::parse) ?: inbox.ensureNotification(notice)
++        if (state.messageUri == null) {
++            state = state.copy(messageUri = uri.toString())
++            states.write(id, state)
++            notify(id, uri, notice, false)
++        }
++        if (!canReceive()) return true
++        // A crash after the provider commit must never write attachments or insert a row again.
++        if (state.phase in listOf(MmsPhase.NEW, MmsPhase.DOWNLOADING) && inbox.isRetrieved(uri)) {
++            val oldToken = state.token
++            state = state.copy(phase = MmsPhase.STORED, token = null, result = null)
++            states.write(id, state)
++            oldToken?.let(transport::release)
++        }
++        if (state.phase in listOf(MmsPhase.NEW, MmsPhase.DOWNLOADING) && state.result != Activity.RESULT_OK) {
++            if (notice.expiresAtSeconds <= now() / 1000) return fail(id, state, notice, "expired")
++            if (notice.messageSize > MmsCodec.MAX_DOWNLOAD_BYTES) return fail(id, state, notice, "too-large")
++        }
++        if (notice.subscriptionId !in 0 until Int.MAX_VALUE) return fail(id, state, notice, "missing-sim")
++        when (state.phase) {
++            MmsPhase.NEW -> {
++                if (state.downloads >= MAX_DOWNLOADS) return fail(id, state, notice, "download-failed")
++                val next = state.copy(phase = MmsPhase.DOWNLOADING, token = UUID.randomUUID().toString(),
++                    startedAt = now(), result = null, downloads = state.downloads + 1)
++                states.write(id, next)
++                try { transport.download(id, requireNotNull(next.token), notice) }
++                catch (_: Exception) { states.recordResult(id, requireNotNull(next.token), TRANSFER_ERROR) }
++                return true
++            }
++            MmsPhase.DOWNLOADING -> {
++                if (state.result == Activity.RESULT_OK) {
++                    val message = try { MmsCodec.decode(transport.readDownload(requireNotNull(state.token)), notice.receivedAt) }
++                        catch (_: IOException) { return retryDownload(id, state, notice) }
++                    if (message !is RetrieveConf || message.retrieveStatus !in listOf(0, PduHeaders.RETRIEVE_STATUS_OK)) {
++                        return retryDownload(id, state, notice)
++                    }
++                    inbox.saveRetrieved(uri, notice, message)
++                    states.write(id, state.copy(phase = MmsPhase.STORED, token = null, result = null))
++                    transport.release(requireNotNull(state.token))
++                    notify(id, uri, notice, true)
++                    return true
++                }
++                if (state.result != null || now() - state.startedAt >= TRANSFER_TIMEOUT) {
++                    return retryDownload(id, state, notice)
++                }
++                return true
++            }
++            MmsPhase.STORED -> {
++                if (state.acknowledgements >= MAX_ACKS) return fail(id, state, notice, "acknowledgement-failed")
++                val next = state.copy(phase = MmsPhase.ACKNOWLEDGING, token = UUID.randomUUID().toString(),
++                    startedAt = now(), result = null, acknowledgements = state.acknowledgements + 1)
++                states.write(id, next)
++                try { transport.acknowledge(id, requireNotNull(next.token), notice) }
++                catch (_: Exception) { states.recordResult(id, requireNotNull(next.token), TRANSFER_ERROR) }
++                return true
++            }
++            MmsPhase.ACKNOWLEDGING -> {
++                if (state.result == Activity.RESULT_OK) {
++                    states.write(id, state.copy(phase = MmsPhase.DONE))
++                    finish(id, state)
++                    return false
++                }
++                if (state.result != null || now() - state.startedAt >= TRANSFER_TIMEOUT) {
++                    states.write(id, state.copy(phase = MmsPhase.STORED, token = null, result = null))
++                    state.token?.let(transport::release)
++                }
++                return true
++            }
++            else -> return false
++        }
++    }
++
++    private fun retryDownload(id: String, state: MmsReceiveState, notice: MmsNotice): Boolean {
++        if (state.downloads >= MAX_DOWNLOADS) return fail(id, state, notice, "download-failed")
++        states.write(id, state.copy(phase = MmsPhase.NEW, token = null, result = null))
++        state.token?.let(transport::release)
++        return true
++    }
++
++    private fun fail(id: String, state: MmsReceiveState, notice: MmsNotice?, error: String): Boolean {
++        states.write(id, state.copy(phase = MmsPhase.FAILED, token = null, result = null, error = error))
++        state.token?.let(transport::release)
++        val uri = state.messageUri?.let(Uri::parse)
++        if (uri != null && !inbox.isRetrieved(uri)) {
++            inbox.markDownloadFailed(uri)
++            notify(id, uri, notice, false)
++        } else if (uri == null) notify(id, null, notice, false)
++        return false // Retain the raw envelope and reason for an explicit retry.
++    }
++
++    private fun finish(id: String, state: MmsReceiveState) {
++        state.token?.let(transport::release)
++        pushes.remove(id)
++        states.remove(id)
++    }
++
++    companion object {
++        const val TRANSFER_TIMEOUT = 10 * 60 * 1000L
++        const val MAX_DOWNLOADS = 4
++        const val MAX_ACKS = 3
++        private const val TRANSFER_ERROR = 1
++    }
++}
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -3,6 +3,7 @@
+     xmlns:tools="http://schemas.android.com/tools">
+ 
+     <uses-permission android:name="android.permission.RECEIVE_SMS" />
++    <uses-permission android:name="android.permission.READ_SMS" />
+     <uses-permission android:name="android.permission.RECEIVE_MMS" />
+     <uses-permission android:name="android.permission.SEND_SMS" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+@@ -19,6 +20,20 @@
+         android:roundIcon="@mipmap/ic_launcher_round"
+         android:supportsRtl="true"
+         android:theme="@style/Theme.PixelSMS">
++        <provider
++            android:name=".data.mms.MmsTransferProvider"
++            android:authorities="${applicationId}.mms-transfer"
++            android:exported="false"
++            android:grantUriPermissions="true">
++            <grant-uri-permission android:pathPrefix="/transfer/" />
++        </provider>
++
++        <receiver
++            android:name=".data.mms.MmsTransferResultReceiver"
++            android:exported="false" />
++        <receiver
++            android:name=".data.mms.MmsRetryReceiver"
++            android:exported="false" />
+         <service
+             android:name=".data.sms.RespondViaMessageService"
+             android:exported="true"
+@@ -35,10 +50,9 @@
+ 
+         <receiver
+             android:name=".data.mms.MmsDeliverReceiver"
+-            android:enabled="false"
++            android:enabled="true"
+             android:exported="true"
+             android:permission="android.permission.BROADCAST_WAP_PUSH">
+-            <!-- Enable only after MMS download and provider persistence are operational. -->
+             <intent-filter>
+                 <action android:name="android.provider.Telephony.WAP_PUSH_DELIVER" />
+                 <data android:mimeType="application/vnd.wap.mms-message" />
+@@ -69,6 +83,8 @@
+                 <category android:name="android.intent.category.BROWSABLE" />
+                 <data android:scheme="sms" />
+                 <data android:scheme="smsto" />
++                <data android:scheme="mms" />
++                <data android:scheme="mmsto" />
+             </intent-filter>
+         </activity>
+ 

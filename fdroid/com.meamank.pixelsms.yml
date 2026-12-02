@@ -1,0 +1,33 @@
+# Build metadata for the F-Droid main repository.
+#
+# Copy this file to `metadata/com.meamank.pixelsms.yml` in a fork of
+# https://gitlab.com/fdroid/fdroiddata and open a merge request. See
+# fdroid/README.md for the full checklist.
+#
+# Keep this file in sync with app/build.gradle.kts on every release.
+
+Categories:
+  - Phone & SMS
+License: GPL-3.0-or-later
+AuthorName: Aman
+SourceCode: https://github.com/meamank/pixelsms
+IssueTracker: https://github.com/meamank/pixelsms/issues
+Changelog: https://github.com/meamank/pixelsms/blob/main/CHANGELOG.md
+
+AutoName: Pixel SMS
+
+RepoType: git
+Repo: https://github.com/meamank/pixelsms.git
+
+Builds:
+  - versionName: '1.0'
+    versionCode: 1
+    commit: v1.0
+    subdir: app
+    gradle:
+      - yes
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags
+CurrentVersion: '1.0'
+CurrentVersionCode: 1

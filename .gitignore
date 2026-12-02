@@ -1,0 +1,35 @@
+# Android Studio / Gradle
+*.iml
+.gradle/
+.kotlin/
+.idea/
+local.properties
+/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+*.hprof
+
+# Release signing material. Never commit these.
+keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+
+# Build outputs
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Local reference material (contains proprietary APKs and extracted
+# resources that are not part of Pixel SMS and must not be redistributed).
+/reverse-sms-app/
+
+# macOS / editors
+.DS_Store
+*.swp
+*.swo
