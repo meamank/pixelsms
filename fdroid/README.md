@@ -24,6 +24,9 @@ and publishes apps for F-Droid.
 
 ## Submit
 
+Create a **new branch** in your fork. Do not commit to `master`: F-Droid asks
+contributors not to open merge requests from a protected branch.
+
 ```bash
 # Fork https://gitlab.com/fdroid/fdroiddata and clone your fork
 cd fdroiddata
@@ -39,6 +42,22 @@ fdroid build com.meamank.pixelsms
 Then commit, push, and open a merge request with the **New App** label. You can
 also open an RFP issue first:
 <https://gitlab.com/fdroid/rfp/-/issues>.
+
+### If the pipeline fails immediately with no jobs
+
+A brand-new GitLab account must verify its identity before GitLab.com shared
+runners are allowed to run CI jobs. The symptom is a pipeline that fails in
+under a second with `started_at: null`, `duration: null`, and zero jobs.
+
+Verify the account with a phone number or credit card at
+<https://gitlab.com/-/profile/account>, then retry the pipeline. If verification
+is not possible, say so in the merge request and ask a maintainer to run CI.
+
+Also make sure:
+
+- the fork is public,
+- the merge request comes from a topic branch, not `master`,
+- the `commit:` field is the **full 40-character hash**, not a tag or branch.
 
 ## Update the metadata for each release
 
