@@ -51,7 +51,12 @@ android {
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release").takeIf { releaseStoreFile != null }
+            // F-Droid's build server strips the signingConfigs block above and this
+            // single-line assignment, leaving an unsigned release APK for it to sign.
+            // Keep the assignment on one line so that strip stays in sync.
+            if (releaseStoreFile != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
