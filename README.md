@@ -2,6 +2,7 @@
 
 **A private, offline-first SMS & MMS messenger for Android.**
 
+[![CI](https://github.com/meamank/pixelsms/actions/workflows/ci.yml/badge.svg)](https://github.com/meamank/pixelsms/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/meamank/pixelsms?display_name=tag&sort=semver)](https://github.com/meamank/pixelsms/releases)
 [![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3ddc84.svg)](https://developer.android.com/about/versions/nougat)
