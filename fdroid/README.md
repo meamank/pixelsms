@@ -4,6 +4,30 @@ The file in this directory is a template for
 [fdroiddata](https://gitlab.com/fdroid/fdroiddata), the repository that builds
 and publishes apps for F-Droid.
 
+## Status
+
+The first submission, [MR !60214](https://gitlab.com/fdroid/fdroiddata/-/merge_requests/60214),
+was closed on 2026-12-03. Every pipeline job passed, including `fdroid build`
+and `check apk`, so this was a policy decision, not a technical one. The
+reviewer gave three reasons:
+
+1. the merge request template was not followed,
+2. the app had not been developed for three months yet
+   ([Quality Control point 6](https://f-droid.org/en/docs/Inclusion_Policy/)),
+3. the app was judged not to provide unique features (point 5).
+
+Plan:
+
+- `izzyondroid-request.md` holds the ready-to-paste [IzzyOnDroid](https://izzyondroid.org/)
+  inclusion request. IzzyOnDroid does not apply the three-month rule and keeps
+  the developer signature.
+- `fdroid-mr.md` holds the filled-in fdroiddata merge request description for a
+  resubmission after **2027-01-23**, three months after development started
+  (2026-10-23, the oldest source files).
+
+Do not reopen the closed merge request without a new commit and the template
+filled in; open a fresh one instead.
+
 ## Before submitting
 
 1. **Publish the source on GitHub.** The repository must be public at
@@ -42,6 +66,10 @@ fdroid build com.meamank.pixelsms
 Then commit, push, and open a merge request with the **New App** label. You can
 also open an RFP issue first:
 <https://gitlab.com/fdroid/rfp/-/issues>.
+
+Use the project's own merge request template rather than free-form text. The
+description in `fdroid-mr.md` follows it; the original was closed partly because
+it did not.
 
 ### If the pipeline fails immediately with no jobs
 
